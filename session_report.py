@@ -43,10 +43,12 @@ def _cited_documents(messages: Sequence[Mapping[str, object]], mode: str) -> tup
 
 def get_escalation_advice(messages: Sequence[Mapping[str, object]], mode: str) -> tuple[str, ...]:
     """Return the recorded guidance from the turn that recommended professional help."""
-    if mode != "live":
-        return ()
     for message in reversed(messages):
-        if message.get("role") != "assistant" or message.get("mode") != mode or message.get("escalation") is not True:
+        if message.get("mode") != mode:
+            continue
+        if message.get("role") == "safety":
+            return (str(message["text"]),)
+        if mode != "live" or message.get("role") != "assistant" or message.get("escalation") is not True:
             continue
         advice = []
         text = message.get("text")
@@ -120,10 +122,13 @@ def build_session_report(
     if memory.outcome == SessionOutcome.RESOLVED and memory.resolution_note:
         section("Resolution confirmed by the user", (memory.resolution_note,))
     if memory.outcome == SessionOutcome.ESCALATE and memory.escalation_reason:
-        section("Escalation guidance (AI recommendation)", (memory.escalation_reason,))
+        origin = "built-in safety guidance" if any(
+            m.get("role") == "safety" and m.get("mode") == mode for m in messages
+        ) else "AI recommendation"
+        section(f"Escalation guidance ({origin})", (memory.escalation_reason,))
         advice = get_escalation_advice(messages, mode)
         if advice:
-            section("Advice from the escalation reply (AI recommendation)", advice)
+            section(f"Advice from the escalation reply ({origin})", advice)
         lines.extend(("", "If you contact a technician, share the relevant symptoms, dated readings, steps tried, and outcomes below."))
 
     for key in ("symptoms", "system_information", "recent_changes"):

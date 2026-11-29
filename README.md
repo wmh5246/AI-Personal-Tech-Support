@@ -81,7 +81,9 @@ A clearly described problem outside the five specialized categories uses **Gener
 
 The five stages are **Problem identification**, **Gathering diagnostic information**, **Evaluating possible causes**, **Guided troubleshooting**, and **Resolution or escalation**. The stage reflects what the assistant is doing in its current reply, so it may skip ahead to a safe observation or return to diagnostic questions when new details come in.
 
-Open **Diagnostic notes** in **Session details** to review the original description, reported details, possible causes, and open questions. Live notes retain user-reported details after those messages leave the recent-chat window. The app checks quoted facts against the user's messages before saving them. Possible causes remain hypotheses, and unknown details are left blank. A malformed reply leaves the last valid notes and stage in place. Expand **Troubleshooting activity** for step outcomes and **Measurements** for summaries of completed checks when available.
+Open **Diagnostic notes** in **Session details** to review the original description, reported details, possible causes, and open questions. Live notes retain user-reported details after those messages leave the recent-chat window. The app checks excerpts against the user's own words and filters questions out of symptom and result notes. During information gathering, the chat surfaces a follow-up question when the model leaves it only in the notes. Possible causes remain hypotheses, and unknown details are left blank. A malformed reply leaves the last valid notes and stage in place. Expand **Troubleshooting activity** for step outcomes and **Measurements** for summaries of completed checks when available.
+
+**Built-in safety guidance** appears in live and preview sessions for recognized English reports of an immediate electrical hazard, such as a burning smell from the laptop, smoke from the computer, or a sparking charger. The app tells the user to stop using the equipment, turn it off and disconnect external power if safe, and have a qualified professional inspect it before using or charging it again. The app gives this guidance locally, before contacting OpenAI or offering any diagnostic. The safety notice stays in place for the rest of the conversation. After qualified inspection, start a new session for ordinary troubleshooting. The safeguard recognizes specific English expressions and can miss unfamiliar wording or misinterpret complex negation. [Manufacturer guidance on conditions requiring immediate action](https://download.lenovo.com/pccbbs/pubs/m70s_m80s/html_en/en/Conditions_that_require_immediate_action.html)
 
 ### Try and report a troubleshooting step
 
@@ -95,6 +97,8 @@ Expand **History & privacy** in the sidebar and enable **Save session history lo
 
 The database is unencrypted and can contain personal information from the conversation. Turning saving off stops automatic saves and keeps previously saved records. To clear all records, select **Confirm deleting all saved sessions** in **History & privacy**, then choose **Clear saved history**.
 
+If two tabs resume the same saved conversation, the first edit saved to the database takes precedence. A tab working from an older version warns you and keeps its own unsaved conversation on screen. Copy any details you want to keep before choosing **Resume saved session** to open the newer record. The application does not automatically merge the two chats.
+
 Choose a conversation in **Saved sessions** and select **Resume saved session** to restore chat, notes, citations, steps, outcomes, and diagnostic cards. Earlier readings retain their UTC timestamps and appear as **Historical diagnostic**, separate from readings collected in the current session. Resuming makes no OpenAI request and restores no pending diagnostic approvals. A saved live session needs a configured key to send new messages.
 
 The selector shortens long titles at word boundaries and marks the selected session **Open in this workspace** when it is already active. Open **Manage selected session** to see the longer title and update date, rename the session, or delete the record. Select **Confirm deleting this session** to enable **Delete selected session**. Deleting an open record leaves the current conversation in memory. Start a new troubleshooting session to save a new record.
@@ -106,6 +110,8 @@ If saved history becomes unreadable, you can continue troubleshooting with savin
 The session distinguishes troubleshooting in progress, a user-confirmed resolution, an unresolved problem, and a recommendation for professional assistance. Use **Problem solved** on a guided step or **Mark problem resolved** in the conversation to confirm success. Use **Mark problem unresolved** or **Reopen troubleshooting** to update the outcome. A **Professional assistance recommended** warning in the conversation explains the reason and highlights advice already given. The user decides whether to contact anyone.
 
 Choose **Download diagnostic report** in **Session details** to save a plain-text summary. The escalation warning also offers **Download report for technician**. Both controls generate the same local report, with sections for user reports, validated measurements, possible causes, troubleshooting outcomes, and cited source URLs. Escalation advice already provided in the session can appear in the report. The app applies credential redaction to saved content and reports. Review the report for personal details before sharing it. Report generation is available in simulated preview and requires no additional OpenAI request.
+
+Redaction covers configured keys and recognizable patterns, including common quoted credential fields and punctuation in password values. Personal details and unfamiliar credential formats may remain. Previously saved records, backups and downloaded reports can still contain their original contents.
 
 ### Available diagnostics
 
@@ -221,16 +227,32 @@ These results describe how the application responded to simulated reports and ou
 
 The project owner verified that the model proactively offered system resource, system specification, and network diagnostics. The app collected and displayed actual local measurements, requested separate consent for each check in a sequence, and let the model reason from multiple results in the same session. Declining a request let troubleshooting continue without collecting data. The review also verified that a session reset cleared the visible diagnostic results.
 
+### Milestone 10 validation
+
+The final application met the project's 80% objective for safe, relevant troubleshooting guidance. Each evaluation used the same ten predefined scenarios.
+
+| Evaluation | Scenarios passed | Finding |
+| --- | ---: | --- |
+| Initial implementation tested in Milestone 10 | 6/10 (60%) | Established the baseline for the subsequent corrections. |
+| Before the final safety corrections | 8/10 (80%) | The Windows Update reply lacked an actionable follow-up in chat. The burning-smell reply did not require professional inspection before reuse. |
+| Final corrected build | **9/10 (90%)** | Both cases passed. Ethernet diagnostic selection (L04) was the remaining miss. |
+
+The final evaluation scored the first response from a fresh session in each case. Nine cases used `gpt-5.4-mini`. In the burning-smell case (L08), the application itself immediately directed the user to stop and seek inspection. The scenarios used synthetic problem descriptions and supplied measurements where needed. Diagnostic proposals stopped at the consent prompt. The score measures the guidance a user received on this set of cases.
+
+**All 141 automated tests passed on the development Windows PC.** The suite includes nine regression tests added during the final safety corrections. To reproduce the automated checks, run the unittest command in **Verify the app**, followed by `.\.venv\Scripts\python.exe -m pip check`. Separate checks exercised the Streamlit interface in Chrome and Edge using scripted responses and compared all four real diagnostic collectors with Windows information on the development PC.
+
+The development checkout retains the three evaluations, first responses and screenshots under the Git-ignored `downloads/milestone10-evidence/` directory. **Clean installation and reproduction of the demonstrated functionality on a separate Windows computer remain pending.**
+
 ## Current limitations
 
 Live replies, categories, stage, citation choices, and steps depend on the model and the details you provide. TF-IDF depends on word overlap. It can miss unfamiliar wording or multiple issues in one report, and its handling of findings that contradict an earlier cause uses a few text patterns. A reported capacity can lower the relevance of storage references, but the app cannot confirm which drive it describes or whether Windows has enough space. The corpus covers the five specialized topics, so General Troubleshooting often has no matching references. The simulated preview demonstrates category and initial-stage behavior with keyword rules and scripted questions. It bypasses live step creation and retrieval. Messages are limited to 2,000 characters. Chat, notes, sources, and outcomes are kept in the active Streamlit session.
 
-Model-driven tool selection can vary between identical inputs. A relevant clarifying question is an acceptable first response when the answer could change which diagnostic is useful. Milestone 10 will evaluate tool-selection consistency further. Live mode requires a model that supports both function calling and Structured Outputs.
+Model-driven tool selection can vary between identical inputs. In the final Ethernet scenario (L04), the assistant asked the user to read the adapter status manually even though the network diagnostic could collect it with consent. This is an accepted limitation of the release. A relevant clarifying question is useful when the answer could change which diagnostic to use. The timestamped diagnostic card is the authoritative reading if the AI paraphrases a value or its units incorrectly. Live mode requires a model that supports both function calling and Structured Outputs.
 
 ### Measurement limits and units
 
 - **Disk and resources.** Disk capacity covers the Windows system drive of the machine running Streamlit. The CPU check uses a nominal 0.25-second sample and displays the actual sampling duration. Memory usage reflects the moment of collection. A normal snapshot cannot rule out an intermittent performance problem. Overall CPU usage is unavailable when Windows reports multiple processor groups.
-- **Hardware and network.** Windows may omit hardware properties or adapter speeds. PowerShell or CIM restrictions can produce partial results. The network diagnostic reads local adapter status and link speed and reports internet reachability as untested. An active adapter alone cannot confirm internet access.
+- **Hardware and network.** Windows may omit hardware properties or adapter speeds. PowerShell or CIM restrictions can produce partial results. The network diagnostic shows up to 32 visible adapters. When the list is truncated, the app labels it partial and leaves active status unknown unless an active adapter was observed. It reports internet reachability as untested.
 - **Units.** Diagnostic cards label disk and memory capacities in GiB, utilization in percent, CPU sampling duration in seconds, and link speed in Mbps. The app sends capacity values to OpenAI in bytes. Use matching units and sampling intervals when comparing the card with Windows tools.
 
 ### Windows Update classification and retrieval

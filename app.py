@@ -36,8 +36,9 @@ from diagnostic_registry import DIAGNOSTIC_TOOLS, DiagnosticRecord, DiagnosticRe
 from knowledge_base import KnowledgeDocument, RetrievalResult, resolve_citations, retrieve_references
 from api_configuration import credential_identity, get_session_ai_settings, mark_authentication, render_api_configuration
 from privacy import redact_secrets
+from physical_safety import SafetyReply, physical_safety_reply
 from session_report import build_session_report, get_escalation_advice
-from session_store import SessionStore, SessionStoreError, capture_session, title_from_problem
+from session_store import SessionConflictError, SessionStore, SessionStoreError, capture_session, title_from_problem
 from troubleshooting import CATEGORY_LABELS, QUICK_STARTS, detect_preview_category, placeholder_reply
 
 
@@ -211,12 +212,20 @@ def persist_current_session(store: SessionStore, secrets: tuple[str, ...]) -> No
     try:
         snapshot = capture_session(mode, st.session_state.category, memory, st.session_state.messages, secrets)
         content = snapshot.model_dump_json()
-        if st.session_state.saved_content.get(session_id) == content:
+        previous = st.session_state.saved_content.get(session_id)
+        if previous == content:
             return
         saved = store.save(
             session_id, session_title(mode, memory, secrets), snapshot, secrets=secrets,
-            require_existing=session_id in st.session_state.saved_content,
+            require_existing=previous is not None, expected_snapshot=previous,
         )
+    except SessionConflictError:
+        st.session_state.suppressed_saves.add(session_id)
+        st.session_state.history_error = (
+            "Another window saved newer messages. Your changes are still open here. "
+            "Resume the saved session to use its latest version."
+        )
+        return
     except SessionStoreError:
         st.session_state.history_error = "The current session could not be saved. You can continue troubleshooting."
         return
@@ -589,6 +598,11 @@ def render_quick_starts() -> None:
 
 
 def render_message(message: ChatMessage) -> None:
+    if message["role"] == "safety":
+        with st.chat_message("assistant", avatar=":material/support_agent:"):
+            st.caption("Built-in safety guidance")
+            st.text(message["text"])
+        return
     if message["role"] == "diagnostic":
         render_diagnostic_card(message)
         return
@@ -796,6 +810,19 @@ def redact_reply(update: DiagnosticReply) -> DiagnosticReply:
     return DiagnosticReply.model_validate(clean(update.model_dump(mode="json")))
 
 
+def record_safety_notice(notice: SafetyReply) -> None:
+    memory = current_memory()
+    # A newly reported hazard takes priority even if step feedback marked the
+    # original performance problem solved.
+    memory.reopen()
+    memory.apply(notice, [reported_text(st.session_state.messages[-1])])
+    st.session_state.active_step = None
+    st.session_state.last_retrieval = None
+    message: ChatMessage = {"role": "safety", "mode": current_mode(), "text": notice.reply}
+    st.session_state.messages.append(message)
+    render_message(message)
+
+
 def record_live_reply(
     update: DiagnosticReply,
     references: tuple[KnowledgeDocument, ...],
@@ -848,7 +875,12 @@ def collect_pending_diagnostic(settings: AISettings) -> tuple[DiagnosticConsent,
     st.session_state.pending_diagnostic = None
     card = st.session_state.messages[consent.message_index]
     tool = DIAGNOSTIC_TOOLS.get(consent.request.tool_name)
-    if tool is None or card.get("diagnostic_tool") != tool.name or card["diagnostic_status"] != "pending":
+    if (
+        tool is None
+        or card.get("diagnostic_tool") != tool.name
+        or card.get("diagnostic_status") != "pending"
+        or not consent.request.matches_native_call()
+    ):
         card["diagnostic_status"] = "cancelled"
         st.session_state.reply_error = "The requested diagnostic is unavailable. Continue troubleshooting in chat."
         return None
@@ -893,6 +925,11 @@ def reply_to_pending_message(settings: AISettings) -> None:
     mode = messages[-1]["mode"]
     memory = st.session_state.diagnostics[mode]
     category = st.session_state.category
+    # Display the notice immediately in either mode, before retrieval or a live request.
+    notice = physical_safety_reply(messages, mode, memory.detected_category)
+    if notice is not None:
+        record_safety_notice(notice)
+        return
     if mode == "preview":
         first_message = not any(message["mode"] == "preview" for message in messages[:-1])
         previous_category = memory.detected_category
@@ -925,6 +962,9 @@ def reply_to_pending_message(settings: AISettings) -> None:
         except AIServiceError as error:
             mark_authentication(settings, False)
             st.session_state.reply_error = str(error)
+            return
+        if isinstance(update, SafetyReply):
+            record_safety_notice(update)
             return
         mark_authentication(settings, True)
         if isinstance(update, PendingDiagnostic):

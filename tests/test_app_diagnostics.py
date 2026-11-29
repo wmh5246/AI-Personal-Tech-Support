@@ -1,6 +1,7 @@
 """Exercise diagnostic consent and result handling with mocked OpenAI and measurements."""
 
 import json
+import tempfile
 import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -23,6 +24,13 @@ from diagnostic_tools import (
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+def setUpModule():
+    directory = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch("session_store.default_db_path", return_value=Path(directory) / "qa.sqlite3"))
+
+
 STORAGE_PROBLEM = "My C drive is almost full and Windows shows a low disk space warning."
 FIRST_CALL_ID = "call_disk_first"
 SECOND_CALL_ID = "call_disk_second"
@@ -369,6 +377,10 @@ class DiagnosticConsentTests(unittest.TestCase):
 
         notes = json.loads(self.responses.call_args.kwargs["input"][0]["content"].split("\n", 1)[1])
         expected = [{"tool_name": name, "result": asdict(MEASUREMENTS[name])} for name in (first, second)]
+        expected[0]["display_values"] = {
+            "total_memory_bytes": "16.00 GiB", "used_memory_bytes": "6.00 GiB",
+            "available_memory_bytes": "10.00 GiB",
+        }
         self.assertEqual(notes["diagnostic_results"], json.loads(json.dumps(expected)))
         self.assertEqual(self.responses.call_count, 5)
         self.collectors[first].assert_called_once_with()
@@ -435,6 +447,17 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assert_measurements()
         self.assertFalse(self.app.metric)
 
+    def test_unconfirmed_call_pairing_cancels_before_collection(self):
+        self.responses.return_value = tool_request()
+        self.submit_problem()
+        with patch("ai_service.PendingDiagnostic.matches_native_call", return_value=False):
+            self.click(self.consent_button("Allow diagnostic").key)
+        self.assert_no_collection()
+        self.assert_measurements()
+        self.assert_no_consent_buttons()
+        self.assertEqual(self.responses.call_count, 1)
+        self.assertTrue(self.app.error)
+
     def test_malformed_collector_result_does_not_reach_the_model_or_diagnostic_history(self):
         name = "get_system_info"
         self.collectors[name].return_value = {"private_field": "unexpected collector detail"}
@@ -491,7 +514,13 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assertEqual(self.responses.call_count, 2)
         self.submit_problem("Can you explain what that diagnostic measured?")
         notes = json.loads(self.responses.call_args.kwargs["input"][0]["content"].split("\n", 1)[1])
-        self.assertEqual(notes["diagnostic_results"], [{"tool_name": "check_disk_space", "result": asdict(MEASUREMENT)}])
+        self.assertEqual(notes["diagnostic_results"], [{
+            "tool_name": "check_disk_space",
+            "result": asdict(MEASUREMENT),
+            "display_values": {
+                "total_bytes": "128.00 GiB", "used_bytes": "96.00 GiB", "available_bytes": "32.00 GiB",
+            },
+        }])
         self.assertTrue(self.app.metric)
         self.collect.assert_called_once_with()
         self.assertEqual(self.responses.call_count, 3)

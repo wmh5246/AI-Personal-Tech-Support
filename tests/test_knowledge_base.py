@@ -126,3 +126,11 @@ class KnowledgeBaseTests(unittest.TestCase):
             result = retrieve_references("Wi-Fi dropped.")
         self.assertFalse(result.available)
         self.assertEqual(result.documents, ())
+
+    def test_unreadable_json_nesting_uses_the_same_local_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "knowledge.json"
+            path.write_text("[]", encoding="utf-8")
+            with patch("knowledge_base.json.loads", side_effect=RecursionError):
+                with self.assertRaisesRegex(KnowledgeBaseError, "missing or invalid"):
+                    load_knowledge_base(path)

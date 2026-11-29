@@ -1,6 +1,7 @@
 """Exercise the same Streamlit widgets and callbacks used in the browser."""
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,14 @@ from knowledge_base import KnowledgeBaseError, load_knowledge_base
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+def setUpModule():
+    # Even a homepage with saving disabled lists existing history in the sidebar.
+    directory = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch("session_store.default_db_path", return_value=Path(directory) / "qa.sqlite3"))
+
+
 SOUND_STEP = GuidedStep(
     title="Check the active sound output",
     instructions="Open Windows Sound settings and look for your headphones under Output.",

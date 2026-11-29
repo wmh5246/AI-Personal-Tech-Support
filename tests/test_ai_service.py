@@ -3,13 +3,14 @@
 import json
 import os
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from httpx2 import Client, MockTransport, Request, Response
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import Response as SDKResponse, ResponseFunctionToolCall, ResponseOutputMessage
 
 from ai_service import (
     DEFAULT_MODEL,
@@ -219,6 +220,33 @@ class AIServiceTests(unittest.TestCase):
                     get_live_reply(self.settings, self.history, None, self.memory)
                 self.create_response.assert_called_once()
 
+    def test_malformed_sdk_message_content_has_a_safe_error(self):
+        message = ResponseOutputMessage.model_construct(type="message", content=None)
+        self.create_response.return_value = SDKResponse.model_construct(status="completed", output=[message])
+        with self.assertRaisesRegex(AIServiceError, "did not return a usable reply"):
+            get_live_reply(self.settings, self.history, None, self.memory)
+        self.create_response.assert_called_once()
+
+    def test_strict_response_format_uses_a_standalone_stage_reference(self):
+        self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()])
+        get_live_reply(self.settings, self.history, None, self.memory)
+        schema = self.create_response.call_args.kwargs["text"]["format"]["schema"]
+        self.assertEqual(schema["properties"]["stage"], {"$ref": "#/$defs/Stage"})
+
+    def test_continuation_must_match_the_original_tool_call(self):
+        self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()])
+        pending = get_live_reply(self.settings, self.history, None, self.memory)
+        self.create_response.reset_mock()
+        for changed in (
+            replace(pending, call_id="different-call"),
+            replace(pending, tool_name="get_system_info"),
+            replace(pending, output_items=()),
+        ):
+            with self.subTest(tool=changed.tool_name, call=changed.call_id):
+                with self.assertRaisesRegex(AIServiceError, "unsupported diagnostic request"):
+                    get_diagnostic_follow_up(self.settings, changed, {"status": "declined"})
+        self.create_response.assert_not_called()
+
     def test_missing_or_malformed_citation_ids_do_not_discard_the_reply(self):
         base = {
             "reply": "Does the sound work in another app?",
@@ -393,14 +421,20 @@ class AIServiceTests(unittest.TestCase):
         request = self.create_response.call_args.kwargs
         notes = json.loads(request["input"][0]["content"].split("\n", 1)[1])
         self.assertEqual(notes["diagnostic_context_at"], reference_time.isoformat())
-        self.assertEqual(notes["diagnostic_results"], [
+        expected_network = {
+            "tool_name": network_measurement.tool_name, "result": network_measurement.result.as_payload(), "historical": True
+        }
+        expected_disks = [
             {
                 "tool_name": record.tool_name,
                 "result": record.result.as_payload(),
-                **({"historical": True} if record.historical else {}),
+                "display_values": {
+                    "total_bytes": "16.00 GiB", "used_bytes": "12.00 GiB", "available_bytes": "4.00 GiB",
+                },
             }
-            for record in [network_measurement, *disk_measurements[-MAX_CONTEXT_MEASUREMENTS:]]
-        ])
+            for record in disk_measurements[-MAX_CONTEXT_MEASUREMENTS:]
+        ]
+        self.assertEqual(notes["diagnostic_results"], [expected_network, *expected_disks])
         self.assertEqual(self.memory.diagnostic_results, [network_measurement, *disk_measurements])
         self.assertEqual(notes["declined_diagnostics"], ["get_system_info"])
         self.assertIn("First reuse a recent successful measurement", request["instructions"])

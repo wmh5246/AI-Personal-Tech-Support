@@ -62,6 +62,18 @@ class DiagnosticRegistryTests(unittest.TestCase):
                 self.assertEqual(result.status, "error")
                 self.assertEqual(result.measurements, {})
 
+    def test_impossible_os_counter_values_are_rejected_before_display_or_restore(self):
+        outside_native_counter = 1 << 64
+        disk = dict(drive="C:", total_bytes=outside_native_counter, used_bytes=0,
+                    available_bytes=outside_native_counter, used_percent=0)
+        resources = dict(cpu_percent=2, sampling_seconds=10**400,
+                         total_memory_bytes=None, used_memory_bytes=None,
+                         available_memory_bytes=None, memory_percent=None)
+        for name, values, status in (("check_disk_space", disk, "success"),
+                                     ("check_system_resources", resources, "partial")):
+            with self.subTest(tool=name):
+                self.assertFalse(DIAGNOSTIC_TOOLS[name].validate_measurements(values, status))
+
     def test_network_results_only_accept_standardized_adapter_fields_and_no_external_test(self):
         valid = NetworkStatusResult(
             "success", True, (NetworkAdapter("Wi-Fi", "Up", 300),), "not_tested", COLLECTED_AT, None,

@@ -116,6 +116,8 @@ Treat reproducibility as a mandatory academic requirement. The professor or teac
 
 ## Implementation milestones
 
+**Milestones 1–10 are complete.** The project owner approved the final safety corrections and accepted the remaining Ethernet diagnostic-selection limitation. Installation and reproduction of the demonstrated results on a separate Windows computer remain pending.
+
 1. Project setup and basic Streamlit interface.
 2. LLM API integration.
 3. Diagnostic conversation behavior.
@@ -127,7 +129,7 @@ Treat reproducibility as a mandatory academic requirement. The professor or teac
 9. Milestone 9
    - **9A. Completed.** Persistent session history, diagnostic reports, escalation guidance, and API configuration. Keep SQLite history optional, support viewing, resuming, and deleting saved sessions, and exclude local database files from Git. Prioritize reports and escalation if persistent history threatens application stability.
    - **9B. Completed.** UI refinement and usability improvements for the Full Enhancement release.
-10. **Pending.** Comprehensive testing, security review, bug fixes, and reproducibility on a separate Windows computer.
+10. **Completed.** Comprehensive testing, security review, bug fixes, and final safety validation on the development Windows PC.
 
 Complete and verify each milestone before moving on. After reporting the milestone, wait for the project owner's approval before proceeding to the next one. Obtain the owner's approval before committing or pushing changes.
 

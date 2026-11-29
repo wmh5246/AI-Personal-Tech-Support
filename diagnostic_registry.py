@@ -129,6 +129,7 @@ SAFE_ERRORS = (
     diagnostic_tools.RESOURCES_ERROR,
     diagnostic_tools.NETWORK_PARTIAL,
     diagnostic_tools.NETWORK_ERROR,
+    diagnostic_tools.NETWORK_TRUNCATED,
 )
 ADAPTER_TYPES = {"Ethernet", "Wi-Fi", "Cellular", "Loopback", "Tunnel", "Virtual", "Unknown"}
 ADAPTER_STATES = {"Up", "Down", "Testing", "Unknown", "Dormant", "Not present", "Lower layer down"}
@@ -144,11 +145,11 @@ def _valid_timestamp(value: object) -> bool:
 
 
 def _is_positive_integer(value: object) -> bool:
-    return type(value) is int and value > 0
+    return type(value) is int and 0 < value < 2**64
 
 
 def _is_nonnegative_integer(value: object) -> bool:
-    return type(value) is int and value >= 0
+    return type(value) is int and 0 <= value < 2**64
 
 
 def _is_percentage(value: object) -> bool:
@@ -203,7 +204,7 @@ def _valid_system_info(data: dict[str, object], status: ResultStatus) -> bool:
 def _valid_system_resources(data: dict[str, object], status: ResultStatus) -> bool:
     memory = tuple(data[key] for key in ("total_memory_bytes", "used_memory_bytes", "available_memory_bytes", "memory_percent"))
     cpu, seconds = data["cpu_percent"], data["sampling_seconds"]
-    has_cpu = _is_percentage(cpu) and type(seconds) in (float, int) and math.isfinite(seconds) and seconds > 0
+    has_cpu = _is_percentage(cpu) and type(seconds) in (float, int) and 0 < seconds < 2**64
     has_memory = _valid_totals(*memory)
     return (
         (has_cpu or has_memory)
@@ -230,6 +231,9 @@ def _valid_network_status(data: dict[str, object], result_status: ResultStatus) 
             return False
         statuses.append(status)
     expected_active = True if "Up" in statuses else None if "Unknown" in statuses else False
+    if result_status == "partial" and active is None and len(adapters) == diagnostic_tools.MAX_ADAPTERS:
+        # A capped list can establish the presence of an active link, never its absence.
+        return "Up" not in statuses
     return active is expected_active
 
 

@@ -250,7 +250,7 @@ def load_knowledge_base(path: Path = DATA_PATH) -> KnowledgeBase:
         documents = tuple(KnowledgeDocument.model_validate(item) for item in data)
         if len({doc.id for doc in documents}) != len(documents):
             raise ValueError("Document IDs must be unique.")
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise KnowledgeBaseError("The local knowledge base is missing or invalid.") from None
     return KnowledgeBase(documents)
 

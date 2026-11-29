@@ -113,6 +113,58 @@ class AppSessionTests(unittest.TestCase):
         self.assertEqual(self.store.list(), [])
         self.client.assert_not_called()
 
+    def test_concurrent_edits_preserve_newer_saved_chat_and_unsaved_local_chat(self):
+        first = self.start()
+        first.toggle(key="history_enabled").set_value(True).run()
+        first.chat_input[0].set_value("My display flickers.").run()
+        session_id = self.store.list()[0].session_id
+        second = self.start()
+        second.button(key="resume-saved-session").click().run()
+        second.toggle(key="history_enabled").set_value(True).run()
+
+        first.chat_input[0].set_value("External monitor flickers too.").run()
+        second.chat_input[0].set_value("It happens at startup.").run()
+        second.run()
+        self.assertFalse(first.exception or second.exception)
+        self.assertIn("It happens at startup.", [item.value for item in second.text])
+        saved_text = [message.text for message in self.store.get(session_id).snapshot.messages]
+        self.assertIn("External monitor flickers too.", saved_text, "A stale tab replaced the newer saved turn.")
+        self.assertNotIn("It happens at startup.", saved_text)
+        self.assertTrue(any("another" in item.value.lower() for item in second.warning))
+        second.button(key="resume-saved-session").click().run()
+        second.chat_input[0].set_value("The cable is attached.").run()
+        saved_text = [message.text for message in self.store.get(session_id).snapshot.messages]
+        self.assertIn("External monitor flickers too.", saved_text)
+        self.assertIn("The cable is attached.", saved_text)
+        self.client.assert_not_called()
+
+    def test_pausing_saving_keeps_previous_record_and_resuming_saves_current_chat(self):
+        app = self.start()
+        app.chat_input[0].set_value("My monitor flickers.").run()
+        app.toggle(key="history_enabled").set_value(True).run()
+        saved = self.store.list()[0]
+        app.toggle(key="history_enabled").set_value(False).run()
+        app.chat_input[0].set_value("It also happens after startup.").run()
+        self.assertEqual(self.store.list(), [saved])
+        app.toggle(key="history_enabled").set_value(True).run()
+        self.assertIn("It also happens after startup.", [
+            message.text for message in self.store.get(saved.session_id).snapshot.messages
+        ])
+        self.assertFalse(app.exception)
+        self.client.assert_not_called()
+
+    def test_unavailable_history_preserves_preview_chat_and_original_database(self):
+        initial_bytes = b"synthetic damaged history"
+        self.path.write_bytes(initial_bytes)
+        app = self.start()
+        app.toggle(key="history_enabled").set_value(True).run()
+        app.chat_input[0].set_value("My monitor flickers.").run()
+        self.assertIn("My monitor flickers.", [item.value for item in app.text])
+        self.assertTrue(any("could not be saved" in item.value for item in app.warning))
+        self.assertEqual(self.path.read_bytes(), initial_bytes)
+        self.assertFalse(app.exception)
+        self.client.assert_not_called()
+
     def test_live_history_restores_measurements_as_historical_without_a_request(self):
         self.settings.return_value = AISettings(SYNTHETIC_KEY)
         self.responses.side_effect = [
@@ -146,9 +198,11 @@ class AppSessionTests(unittest.TestCase):
 
     def test_escalation_surfaces_recorded_advice_and_both_report_buttons_after_restore(self):
         self.settings.return_value = AISettings(SYNTHETIC_KEY)
-        first_advice = "Stop using the laptop and contact a repair professional."
-        latest_advice = "If safe, turn the laptop off and unplug the charger."
-        later_reply = "A technician may ask when the smell started."
+        # Exercise model-provided escalation history. Electrical hazards have
+        # their own local notice and never call this mocked service.
+        first_advice = "Contact a repair professional about the intermittent display."
+        latest_advice = "Give the technician the timing of the display failures."
+        later_reply = "A technician may ask when the flicker started."
 
         def escalation_reply(advice, reason):
             response = assistant_reply(advice, stage=Stage.RESOLVE, category="gaming")
@@ -159,17 +213,17 @@ class AppSessionTests(unittest.TestCase):
             }).model_dump_json()
             return response
 
-        latest_reason = "The user reported a burning smell and a hot charger."
+        latest_reason = "The user reported repeated display failures on startup."
         self.responses.side_effect = [
-            escalation_reply(first_advice, "The user reported a burning smell."),
+            escalation_reply(first_advice, "The user reported recurring display failures."),
             escalation_reply(latest_advice, latest_reason),
             assistant_reply(later_reply, stage=Stage.EVALUATE, category="gaming"),
         ]
         app = self.start()
         app.toggle(key="history_enabled").set_value(True).run()
         for problem in (
-            "There is a burning smell when the laptop runs.",
-            "The charger feels hot, too.",
+            "My laptop screen keeps flickering even after basic troubleshooting.",
+            "It happens on startup, too.",
             "What information will the repair shop need?",
         ):
             app.chat_input[0].set_value(problem).run()

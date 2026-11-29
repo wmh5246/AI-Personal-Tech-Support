@@ -1,5 +1,7 @@
 """Structured reply schema and evidence-backed notes for a troubleshooting session."""
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
@@ -106,7 +108,11 @@ class DiagnosticReply(BaseModel):
         )
     )
     session_outcome: Literal[SessionOutcome.UNRESOLVED, SessionOutcome.ESCALATE] | None = Field(
-        description="A supported closing outcome, or null during active troubleshooting."
+        description=(
+            "Null for a question about a measurement, even when the question has been fully answered. "
+            "Use Problem unresolved only when the user wants to end unresolved; recommend professional "
+            "assistance when escalation is warranted."
+        )
     )
     escalation_reason: str | None = Field(
         description="Why professional assistance may help, grounded in this session, or null."
@@ -166,8 +172,19 @@ class DiagnosticMemory:
     def apply(self, reply: DiagnosticReply, user_reports: list[str]) -> None:
         """Apply one valid turn, keeping reported details until an explicit correction."""
 
-        def has_evidence(quote: str) -> bool:
-            return bool(quote) and any(quote in report for report in user_reports)
+        # Look up symptoms/results in assertions, so dropping the '?' from a
+        # proposed excerpt cannot turn a question into a user observation.
+        assertions = [
+            sentence for report in user_reports
+            for sentence in re.split(
+                r"(?<=[.!?])\s+|[\r\n]+|[,;]\s*(?=(?:can|could|should|is|are|what|which|when|why|how|does|did)\b)",
+                report, flags=re.I,
+            )
+            if "?" not in sentence and not re.match(
+                r"\s*(?:what|why|how|when (?:is|did)|which|(?:is|are|can|could|does|did|should) "
+                r"(?:my|the|it|this|you|I))\b", sentence, re.I,
+            )
+        ]
 
         self.detected_category = reply.detected_category
         self.stage = reply.stage
@@ -184,8 +201,9 @@ class DiagnosticMemory:
             self.stage = Stage.RESOLVE
         for kind in FACT_LABELS:
             for fact in getattr(reply.new_facts, kind):
-                quote = fact.quote.strip()
-                if not has_evidence(quote):
+                reports = assertions if kind in ("symptoms", "reported_results") else user_reports
+                quote = supported_excerpt(fact.quote, reports)
+                if quote is None:
                     continue
                 notes = self.facts.setdefault(kind, [])
                 if fact.replaces is not None and fact.replaces in notes and fact.replaces != quote:
@@ -196,8 +214,21 @@ class DiagnosticMemory:
         self.possible_causes = list(dict.fromkeys(
             cause.hypothesis.strip()
             for cause in reply.possible_causes
-            if cause.hypothesis.strip() and has_evidence(cause.evidence.strip())
+            if cause.hypothesis.strip() and supported_excerpt(cause.evidence, user_reports) is not None
         ))
         self.unresolved_questions = list(dict.fromkeys(
             question.strip() for question in reply.unresolved_questions if question.strip()
         ))
+
+
+def supported_excerpt(value: str, reports: Sequence[str]) -> str | None:
+    """Accept verbatim user text, allowing one matching pair of quotation marks around it."""
+    quote = value.strip()
+    if quote and any(quote in report for report in reports):
+        return quote
+    pairs = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+    if len(quote) >= 3 and pairs.get(quote[0]) == quote[-1]:
+        inner = quote[1:-1]
+        if inner.strip() and any(inner in report for report in reports):
+            return inner
+    return None

@@ -13,6 +13,8 @@ from diagnostic_registry import DiagnosticRecord, DiagnosticResult
 from diagnostic_state import DiagnosticMemory, GuidedStep, SessionOutcome, Stage, StepFeedback, StepOutcome
 from diagnostic_tools import BYTES_PER_GIB
 from knowledge_base import load_knowledge_base
+from privacy import redact_secrets
+from session_report import build_session_report
 from session_store import SessionSnapshot, SessionStore, SessionStoreError, capture_session, default_db_path, title_from_problem
 
 
@@ -216,3 +218,64 @@ class SessionStoreTests(unittest.TestCase):
             self.store.list()
         self.assertNotIn(str(self.path), str(raised.exception))
         self.assertEqual(self.path.read_bytes(), b"not sqlite")
+
+    def test_unwritable_location_and_busy_store_fail_safely_and_writes_can_retry(self):
+        self.path.parent.write_text("Synthetic file blocking the directory", encoding="utf-8")
+        with self.assertRaisesRegex(SessionStoreError, "unavailable"):
+            self.store.save("first", "First", self._preview())
+        self.path.parent.unlink()
+        self.store.save("first", "First", self._preview())
+        original = self.store.get("first")
+        with closing(sqlite3.connect(self.path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(SessionStoreError, "unavailable"):
+                self.store.rename("first", "New title")
+            self.assertEqual(self.store.get("first"), original)
+            other.rollback()
+        self.assertTrue(self.store.rename("first", "New title"))
+        self.assertEqual(self.store.get("first").summary.title, "New title")
+
+    def test_common_credential_assignments_are_redacted_in_history_and_reports(self):
+        # Harmless sentinels test recognizable assignments without logging their values.
+        marker = "synthetic-marker"
+        examples = [
+            json.dumps({"password": "example " + marker}),
+            json.dumps({"access_token": 'dummy"quoted' + marker}),
+            "API_KEY=example!" + marker,
+        ]
+        for index, text in enumerate(examples):
+            with self.subTest(case=index):
+                memory = DiagnosticMemory(original_problem=text)
+                messages = [{"role": "user", "mode": "preview", "text": text}]
+                snapshot = capture_session("preview", None, memory, messages)
+                self.store.save("redaction", text, snapshot)
+                saved = self.store.get("redaction")
+                report = build_session_report(text, "preview", None, memory, messages)
+                for label, value in (
+                    ("history", saved.snapshot.model_dump_json()),
+                    ("title", saved.summary.title),
+                    ("report", report),
+                ):
+                    self.assertTrue(marker not in value, f"Synthetic marker remained in {label}.")
+                masked = redact_secrets(text)
+                self.assertEqual(masked, redact_secrets(masked))
+
+    def test_legacy_snapshot_and_independent_rename_do_not_block_an_updated_chat(self):
+        snapshot = self._preview()
+        self.store.save("preview", "Initial title", snapshot)
+        legacy = snapshot.model_dump(mode="json")
+        for message in legacy["messages"]:
+            del message["escalation"]
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute("UPDATE sessions SET snapshot = ?", (json.dumps(legacy, indent=2),))
+
+        previous = self.store.get("preview").snapshot
+        self.store.rename("preview", "New title from another tab")
+        messages, memory = previous.restore()
+        messages.append({"role": "user", "text": "Slow after startup.", "mode": "preview"})
+        updated = capture_session("preview", None, memory, messages)
+        saved = self.store.save(
+            "preview", "Old title", updated, require_existing=True, expected_snapshot=previous.model_dump_json(),
+        )
+        self.assertEqual(saved.title, "New title from another tab")
+        self.assertEqual(self.store.get("preview").snapshot, updated)

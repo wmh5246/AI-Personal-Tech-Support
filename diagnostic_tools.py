@@ -27,6 +27,7 @@ RESOURCES_PARTIAL = "Some Windows resource measurements could not be read."
 RESOURCES_ERROR = "Windows could not provide resource measurements."
 NETWORK_PARTIAL = "Some network adapter details could not be read."
 NETWORK_ERROR = "Windows could not provide network adapter status."
+NETWORK_TRUNCATED = f"Only the first {MAX_ADAPTERS} visible adapters are shown. Other adapters may be active."
 
 _GPU_QUERY = (
     "CimCmdlets\\Get-CimInstance -Namespace root/cimv2 -Query 'SELECT Name FROM Win32_VideoController' | "
@@ -35,7 +36,7 @@ _GPU_QUERY = (
 _NETWORK_QUERY = (
     "CimCmdlets\\Get-CimInstance -Namespace root/StandardCimv2 "
     "-Query 'SELECT InterfaceType, InterfaceOperationalStatus, ReceiveLinkSpeed, Virtual FROM MSFT_NetAdapter "
-    "WHERE Hidden = FALSE' | Microsoft.PowerShell.Utility\\Select-Object -First 32 "
+    f"WHERE Hidden = FALSE' | Microsoft.PowerShell.Utility\\Select-Object -First {MAX_ADAPTERS + 1} "
     "-Property InterfaceType, InterfaceOperationalStatus, ReceiveLinkSpeed, Virtual"
 )
 _ADAPTER_TYPES = {6: "Ethernet", 24: "Loopback", 71: "Wi-Fi", 131: "Tunnel", 243: "Cellular", 244: "Cellular"}
@@ -415,8 +416,11 @@ def check_network_status() -> NetworkStatusResult:
         adapters.append(NetworkAdapter(adapter_type, status, speed))
     measured_adapters = tuple(adapters)
     active = any(adapter.operational_status == "Up" for adapter in measured_adapters)
-    if not active and any(adapter.operational_status == "Unknown" for adapter in measured_adapters):
+    truncated = len(rows) > MAX_ADAPTERS
+    if not active and (truncated or any(adapter.operational_status == "Unknown" for adapter in measured_adapters)):
         active = None
+    if truncated:
+        return NetworkStatusResult("partial", active, measured_adapters, "not_tested", _collected_at(), NETWORK_TRUNCATED)
     partial = any(
         adapter.adapter_type == "Unknown"
         or adapter.operational_status == "Unknown"

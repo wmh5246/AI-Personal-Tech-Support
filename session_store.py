@@ -31,6 +31,10 @@ class SessionStoreError(Exception):
     """A safe message for a local history error."""
 
 
+class SessionConflictError(SessionStoreError):
+    """The saved conversation changed since the active tab last read it."""
+
+
 class _StoredData(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -84,7 +88,7 @@ class _StoredResult(_StoredData):
 
 
 class _StoredMessage(_StoredData):
-    role: Literal["user", "assistant", "diagnostic"]
+    role: Literal["user", "assistant", "diagnostic", "safety"]
     text: SavedText
     citation_ids: list[CitationId] = Field(default_factory=list)
     step: GuidedStep | None = None
@@ -109,7 +113,8 @@ class _StoredMessage(_StoredData):
                 self.diagnostic_result.restore(self.diagnostic_tool)
         elif (
             self.diagnostic_status is not None or self.diagnostic_tool is not None or self.diagnostic_result is not None
-            or (self.role == "user" and (self.citation_ids or self.step is not None))
+            or (self.role in ("user", "safety") and (self.citation_ids or self.step is not None))
+            or (self.role == "safety" and self.feedback is not None)
             or (self.role == "assistant" and self.feedback is not None and self.step is None)
         ):
             raise ValueError("Invalid conversation message.")
@@ -333,7 +338,7 @@ class SessionStore:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA trusted_schema = OFF")
             with connection:
-                if create:
+                if write:
                     connection.execute("BEGIN IMMEDIATE")
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
                 empty_schema = version == 0 and create and not connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
@@ -402,7 +407,7 @@ class SessionStore:
 
     def save(
         self, session_id: str, title: str, snapshot: SessionSnapshot, secrets: Iterable[str] = (),
-        *, require_existing: bool = False,
+        *, require_existing: bool = False, expected_snapshot: str | None = None,
     ) -> SessionSummary | None:
         if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id):
             raise SessionStoreError("This session has an invalid identifier.")
@@ -423,6 +428,20 @@ class SessionStore:
                 return None
             if require_existing:
                 # An open browser tab must not recreate a record deleted in another tab.
+                previous = database.execute(
+                    "SELECT snapshot FROM sessions WHERE session_id = ?", (session_id,),
+                ).fetchone()
+                if previous is None:
+                    return None
+                if expected_snapshot is not None and previous["snapshot"] not in (expected_snapshot, data):
+                    # Older snapshots can omit fields that now have defaults. Compare
+                    # their normalized content before treating a formatting change as a conflict.
+                    try:
+                        previous_snapshot = SessionSnapshot.model_validate_json(previous["snapshot"])
+                    except (ValidationError, TypeError, ValueError, OverflowError):
+                        raise SessionStoreError("This saved session is damaged or incompatible.") from None
+                    if previous_snapshot.model_dump_json() != expected_snapshot:
+                        raise SessionConflictError("Another window changed this saved conversation.")
                 database.execute("""
                     UPDATE sessions SET updated_at = ?, snapshot = ?
                     WHERE session_id = ? AND mode = ? AND snapshot != ?

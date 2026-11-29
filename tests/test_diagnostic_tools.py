@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import re
 import subprocess
 import unittest
 from dataclasses import asdict
@@ -14,6 +15,7 @@ from diagnostic_tools import (
     BYTES_PER_GIB,
     CIM_TIMEOUT_SECONDS,
     CPU_SAMPLE_SECONDS,
+    MAX_ADAPTERS,
     NetworkAdapter,
     check_disk_space,
     check_network_status,
@@ -310,6 +312,35 @@ class NetworkStatusTests(unittest.TestCase):
         self.assertIsNone(result.active_adapters_detected)
         self.assertEqual(result.adapters, ())
         self.assertEqual(result.error, "Windows could not provide network adapter status.")
+
+    def test_capped_adapter_list_cannot_rule_out_an_active_adapter(self):
+        from diagnostic_registry import DIAGNOSTIC_TOOLS
+
+        down = {"InterfaceType": 6, "InterfaceOperationalStatus": 2, "Virtual": False}
+        up = {"InterfaceType": 71, "InterfaceOperationalStatus": 1, "ReceiveLinkSpeed": 300_000_000}
+        rows = [down] * MAX_ADAPTERS + [up]
+
+        def bounded_provider(command, **options):
+            limit = int(re.search(r"Select-Object -First (\d+)", command[-1])[1])
+            return SimpleNamespace(stdout=json.dumps(rows[:limit]).encode("utf-8"))
+
+        self.run.side_effect = bounded_provider
+        result = check_network_status()
+        self.assertEqual(result.status, "partial")
+        self.assertIsNone(result.active_adapters_detected)
+        self.assertEqual(len(result.adapters), MAX_ADAPTERS)
+        self.assertIn(str(MAX_ADAPTERS), result.error)
+        self.assertEqual(result.external_connectivity, "not_tested")
+        validated = DIAGNOSTIC_TOOLS["check_network_status"].run()
+        self.assertEqual(validated.status, "partial")
+        self.assertEqual(validated.error, result.error)
+        self.assertIsNone(validated.measurements["active_adapters_detected"])
+
+        # With the same cap, an observed active link is still a positive finding.
+        rows.reverse()
+        result = check_network_status()
+        self.assertEqual(result.status, "partial")
+        self.assertTrue(result.active_adapters_detected)
 
     def test_malformed_provider_output_is_rejected(self):
         for output in (b"", b"not json", b'{"unexpected":"data"}', b"[null]"):
