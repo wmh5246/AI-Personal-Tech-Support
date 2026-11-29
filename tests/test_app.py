@@ -257,7 +257,7 @@ class LiveAppTests(unittest.TestCase):
         self.assertEqual(create_response.call_count, 3)
         app.chat_input[0].set_value("Wi-Fi is working again.").run()
         self.assertIn("**Resolution or escalation**", [item.value for item in app.sidebar.markdown])
-        self.assertIn(":blue-badge[Review outcome]", [item.value for item in app.sidebar.markdown])
+        self.assertIn(":blue-badge[Problem unresolved]", [item.value for item in app.sidebar.markdown])
         self.assertEqual(create_response.call_count, 4)
 
     def test_older_facts_stay_in_context_and_reset_clears_both_modes(self):
@@ -436,7 +436,7 @@ class MilestoneSixAppTests(unittest.TestCase):
         self.submit(update)
         self.assert_category("General Troubleshooting")
         self.assertFalse(self.app.session_state.last_retrieval.documents)
-        self.assertFalse(self.app.get("link_button"))
+        self.assertFalse(any(message.get("link_button") for message in self.app.chat_message))
         request = self.create_response.call_args.kwargs
         self.assertEqual(request["input"][-1]["content"], update)
         self.assertIn(original, request["input"][0]["content"])
@@ -481,12 +481,12 @@ class MilestoneSixAppTests(unittest.TestCase):
 
         self.submit("The printer keeps jamming.")
         self.assertEqual(len(self.app.chat_message[1].get("link_button")), 1)
-        self.assertEqual(len(self.app.get("link_button")), 1)
+        self.assertEqual(sum(len(message.get("link_button")) for message in self.app.chat_message), 1)
         self.assertFalse(self.app.chat_message[3].get("link_button"))
         self.assertTrue(any("General AI guidance" in item.value for item in self.app.chat_message[3].caption))
         self.assertIsNone(self.app.session_state.active_step)
         self.app.button(key="new-session").click().run()
-        self.assertFalse(self.app.get("link_button"))
+        self.assertFalse(any(message.get("link_button") for message in self.app.chat_message))
         self.assertIsNone(self.app.session_state.last_retrieval)
 
     def test_outcome_controls_record_user_feedback_and_only_send_once_per_step(self):
@@ -527,10 +527,10 @@ class MilestoneSixAppTests(unittest.TestCase):
                 if outcome == StepOutcome.SOLVED:
                     self.assertIsNone(self.app.session_state.active_step)
                     self.assertEqual(self.app.session_state.diagnostics["live"].stage, Stage.RESOLVE)
-                    self.assertFalse(self.app.text_input)
+                    self.assertFalse(any((field.key or "").startswith("step-details-") for field in self.app.text_input))
                 else:
                     self.assertEqual(self.app.session_state.active_step, 3)
-                    self.assertEqual(self.app.text_input[0].key, "step-details-3")
+                    self.assertEqual(self.app.text_input(key="step-details-3").label, "Describe what happened (optional)")
 
         self.app.button(key="new-session").click().run()
         self.assertFalse(self.app.chat_message)
@@ -544,7 +544,7 @@ class MilestoneSixAppTests(unittest.TestCase):
         ]
         self.submit("My headphones have no sound.")
         self.app.toggle(key="preview_mode").set_value(True).run()
-        self.assertFalse(self.app.text_input)
+        self.assertFalse(any((field.key or "").startswith("step-details-") for field in self.app.text_input))
         self.submit("Windows Update error 0x80070002.")
         self.assert_category("General Troubleshooting")
         self.assertEqual(self.create_response.call_count, 1)

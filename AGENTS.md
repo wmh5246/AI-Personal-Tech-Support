@@ -124,7 +124,9 @@ Treat reproducibility as a mandatory academic requirement. The professor or teac
 6. Source citations, interactive troubleshooting steps, the General Troubleshooting category, dynamic reclassification, and improved retrieval relevance.
 7. First AI-selected, consent-based, read-only local diagnostic tool.
 8. Additional read-only diagnostic tools.
-9. Session reports, escalation guidance, and basic optional local chat history using SQLite. Support viewing, resuming, and deleting saved sessions, and exclude local database files from Git. Prioritize reports and escalation if persistent history threatens application stability.
+9. Milestone 9
+   - **9A.** Persistent session history, diagnostic reports, escalation guidance, and API configuration. Keep SQLite history optional, support viewing, resuming, and deleting saved sessions, and exclude local database files from Git. Prioritize reports and escalation if persistent history threatens application stability.
+   - **9B.** UI refinement and usability improvements for the Full Enhancement release.
 10. Comprehensive testing, security review, bug fixes, and reproducibility on a separate Windows computer.
 
 Complete and verify each milestone before moving on. After reporting the milestone, wait for the project owner's approval before proceeding to the next one. Obtain the owner's approval before committing or pushing changes.

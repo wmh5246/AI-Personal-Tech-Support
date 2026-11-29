@@ -27,13 +27,17 @@ from diagnostic_state import (
     DiagnosticReply,
     FACT_LABELS,
     GuidedStep,
+    SessionOutcome,
     Stage,
     StepFeedback,
     StepOutcome,
 )
-from diagnostic_registry import DIAGNOSTIC_TOOLS, DiagnosticRecord, DiagnosticResult, DiagnosticTool
-from diagnostic_tools import BYTES_PER_GIB
+from diagnostic_registry import DIAGNOSTIC_TOOLS, DiagnosticRecord, DiagnosticResult, DiagnosticTool, format_diagnostic_value
 from knowledge_base import KnowledgeDocument, RetrievalResult, resolve_citations, retrieve_references
+from api_configuration import credential_identity, get_session_ai_settings, mark_authentication, render_api_configuration
+from privacy import redact_secrets
+from session_report import build_session_report
+from session_store import SessionStore, SessionStoreError, capture_session, title_from_problem
 from troubleshooting import CATEGORY_LABELS, QUICK_STARTS, detect_preview_category, placeholder_reply
 
 
@@ -50,6 +54,7 @@ class ChatMessage(TypedDict):
     diagnostic_status: NotRequired[Literal["pending", "finished", "declined", "cancelled"]]
     diagnostic_tool: NotRequired[str]
     diagnostic_result: NotRequired[DiagnosticResult]
+    historical: NotRequired[bool]
 
 
 @dataclass
@@ -57,6 +62,7 @@ class DiagnosticConsent:
     request: PendingDiagnostic
     message_index: int
     references: tuple[KnowledgeDocument, ...]
+    credential: str | None
     decision: bool | None = None
     consent_id: str = field(default_factory=lambda: uuid4().hex)
 
@@ -73,6 +79,14 @@ def reset_session() -> None:
     st.session_state.active_step = None
     st.session_state.pending_diagnostic = None
     st.session_state.diagnostics = {"live": DiagnosticMemory(), "preview": DiagnosticMemory()}
+    st.session_state.session_ids = new_session_ids()
+    st.session_state.session_titles = {}
+    st.session_state.saved_content = {}
+    st.session_state.suppressed_saves = set()
+
+
+def new_session_ids() -> dict[str, str]:
+    return {"live": uuid4().hex, "preview": uuid4().hex}
 
 
 def select_category(category: Category | None) -> None:
@@ -83,15 +97,25 @@ def select_category(category: Category | None) -> None:
     st.session_state.category = category
 
 
+def current_mode() -> Literal["preview", "live"]:
+    return "preview" if st.session_state.preview_mode else "live"
+
+
 def current_memory() -> DiagnosticMemory:
-    mode = "preview" if st.session_state.preview_mode else "live"
-    return st.session_state.diagnostics[mode]
+    return st.session_state.diagnostics[current_mode()]
+
+
+def session_secrets(defaults: AISettings | None = None) -> tuple[str, ...]:
+    defaults = defaults if defaults is not None else load_ai_settings()
+    effective = get_session_ai_settings(defaults)
+    return tuple(dict.fromkeys(key for key in (defaults.api_key, effective.api_key) if key))
 
 
 def queue_message(text: str, feedback: StepFeedback | None = None) -> None:
     st.session_state.input_error = None
     st.session_state.reply_error = None
-    mode = "preview" if st.session_state.preview_mode else "live"
+    mode = current_mode()
+    text = redact_secrets(text, session_secrets())
     memory = current_memory()
     if memory.original_problem is None:
         memory.original_problem = text
@@ -123,7 +147,7 @@ def submit_step_feedback(index: int, outcome: StepOutcome) -> None:
         return
     message = st.session_state.messages[index]
     step = message["step"]
-    details = st.session_state.get(f"step-details-{index}", "").strip()
+    details = redact_secrets(st.session_state.get(f"step-details-{index}", "").strip(), session_secrets())
     feedback = StepFeedback(step.title, step.instructions, outcome, details)
 
     # Consume the active step before queueing a reply. A second widget event cannot submit it again.
@@ -132,7 +156,9 @@ def submit_step_feedback(index: int, outcome: StepOutcome) -> None:
     memory = current_memory()
     memory.step_history.append(feedback)
     if outcome == StepOutcome.SOLVED:
-        memory.stage = Stage.RESOLVE
+        memory.confirm_resolution(details or f"The user marked the problem solved after: {step.title}.")
+    elif memory.outcome == SessionOutcome.RESOLVED:
+        memory.reopen()
     report = f"Result for “{step.title}”: {outcome.value}."
     queue_message(f"{report}\n{details}" if details else report, feedback)
 
@@ -149,6 +175,13 @@ def change_preview_mode() -> None:
         cancel_pending_diagnostic()
 
 
+def change_api_configuration() -> None:
+    cancel_pending_diagnostic()
+    st.session_state.reply_error = None
+    st.session_state.reply_pending = False
+    st.session_state.preview_mode = not bool(get_session_ai_settings(load_ai_settings()).api_key)
+
+
 def submit_diagnostic_decision(consent_id: str, approved: bool) -> None:
     consent = st.session_state.pending_diagnostic
     if (
@@ -159,6 +192,152 @@ def submit_diagnostic_decision(consent_id: str, approved: bool) -> None:
         and consent.decision is None
     ):
         consent.decision = approved
+
+
+def session_title(mode: str, memory: DiagnosticMemory, secrets: tuple[str, ...]) -> str:
+    session_id = st.session_state.session_ids[mode]
+    return st.session_state.session_titles.get(session_id) or title_from_problem(memory.original_problem, secrets)
+
+
+def persist_current_session(store: SessionStore, secrets: tuple[str, ...]) -> None:
+    if not st.session_state.history_enabled:
+        return
+    mode = current_mode()
+    memory = current_memory()
+    session_id = st.session_state.session_ids[mode]
+    if memory.original_problem is None or session_id in st.session_state.suppressed_saves:
+        return
+    try:
+        snapshot = capture_session(mode, st.session_state.category, memory, st.session_state.messages, secrets)
+        content = snapshot.model_dump_json()
+        if st.session_state.saved_content.get(session_id) == content:
+            return
+        saved = store.save(
+            session_id, session_title(mode, memory, secrets), snapshot, secrets=secrets,
+            require_existing=session_id in st.session_state.saved_content,
+        )
+    except SessionStoreError:
+        st.session_state.history_error = "The current session could not be saved. You can continue troubleshooting."
+        return
+    if saved is None:
+        st.session_state.suppressed_saves.add(session_id)
+        st.session_state.history_error = "This saved session was deleted. Start a new session to save future chats."
+        return
+    st.session_state.saved_content[session_id] = content
+    st.session_state.history_error = None
+
+
+def resume_saved_session(store: SessionStore, session_id: str) -> None:
+    try:
+        saved = store.get(session_id)
+        if saved is None:
+            st.session_state.history_error = "This saved session is no longer available."
+            return
+        messages, memory = saved.snapshot.restore(session_secrets())
+    except SessionStoreError:
+        st.session_state.history_error = "This saved session could not be restored."
+        return
+
+    # Restore content only. Pending replies, tool authorizations and widget state start fresh.
+    reset_session()
+    mode = saved.summary.mode
+    st.session_state.preview_mode = mode == "preview"
+    st.session_state.category = saved.snapshot.manual_category
+    st.session_state.messages = messages
+    st.session_state.diagnostics[mode] = memory
+    st.session_state.session_ids[mode] = session_id
+    st.session_state.session_titles[session_id] = title_from_problem(saved.summary.title, session_secrets())
+    st.session_state.saved_content[session_id] = saved.snapshot.model_dump_json()
+    st.session_state.history_error = None
+
+
+def rename_saved_session(store: SessionStore, session_id: str, title_key: str) -> None:
+    secrets = session_secrets()
+    proposed = st.session_state.get(title_key, "").strip()
+    if not proposed:
+        st.session_state.history_error = "Enter a title to rename this session."
+        return
+    title = title_from_problem(proposed, secrets)
+    try:
+        if not store.rename(session_id, title, secrets=secrets):
+            st.session_state.history_error = "This saved session is no longer available."
+            return
+    except SessionStoreError:
+        st.session_state.history_error = "The session title could not be updated."
+        return
+    st.session_state.session_titles[session_id] = title
+    st.session_state.history_error = None
+
+
+def delete_saved_session(store: SessionStore, session_id: str) -> None:
+    try:
+        store.delete(session_id)
+    except SessionStoreError:
+        st.session_state.history_error = "The saved session could not be deleted."
+        return
+    # Keep the current chat in memory without recreating a deleted row on the next rerun.
+    st.session_state.suppressed_saves.add(session_id)
+    st.session_state.history_error = None
+
+
+def clear_saved_sessions(store: SessionStore) -> None:
+    if not st.session_state.get("confirm-clear-history"):
+        return
+    try:
+        store.clear()
+    except SessionStoreError:
+        st.session_state.history_error = "The saved sessions could not be cleared."
+        return
+    st.session_state.suppressed_saves.update(st.session_state.session_ids.values())
+    st.session_state["confirm-clear-history"] = False
+    st.session_state.history_error = None
+
+
+def render_session_history(store: SessionStore, secrets: tuple[str, ...]) -> None:
+    with st.expander("Saved sessions"):
+        st.toggle("Save session history locally", key="history_enabled")
+        st.caption(
+            "Saved chat and approved measurements may contain personal information. The local database is unencrypted. "
+            "Turning saving off keeps existing records until you delete them."
+        )
+        if st.session_state.history_error:
+            st.warning(st.session_state.history_error)
+        try:
+            sessions = {item.session_id: item for item in store.list()}
+        except SessionStoreError:
+            st.warning("Saved sessions are unavailable. You can still troubleshoot in this session.")
+            return
+        if st.session_state.session_ids[current_mode()] in st.session_state.suppressed_saves:
+            st.caption("This conversation stays in memory. Start a new session to save a new record.")
+        if not sessions:
+            st.caption("No saved sessions yet.")
+            return
+
+        def display_label(session_id: str) -> str:
+            item = sessions[session_id]
+            mode = "Simulated preview" if item.mode == "preview" else "Live"
+            return f"{title_from_problem(item.title, secrets)} · {mode} · {item.updated_at[:10]}"
+
+        options = list(sessions)
+        previous_selection = st.session_state.get("selected_history_session")
+        selected_index = options.index(previous_selection) if previous_selection in sessions else 0
+        # Let Streamlit refresh the widget when a displayed label changes after renaming.
+        selected = st.selectbox("Previous sessions", options, index=selected_index, format_func=display_label)
+        st.session_state.selected_history_session = selected
+        st.button(
+            "Resume saved session", key="resume-saved-session",
+            on_click=resume_saved_session, args=(store, selected),
+        )
+        title_key = f"saved-title-{selected}"
+        with st.form("rename-saved-session"):
+            st.text_input("New session title", key=title_key, max_chars=80)
+            st.form_submit_button("Rename session", on_click=rename_saved_session, args=(store, selected, title_key))
+        st.button(
+            "Delete selected session", key="delete-saved-session",
+            on_click=delete_saved_session, args=(store, selected),
+        )
+        confirmed = st.checkbox("Confirm deleting all saved sessions", key="confirm-clear-history")
+        st.button("Clear saved history", key="clear-saved-history", disabled=not confirmed, on_click=clear_saved_sessions, args=(store,))
 
 
 def render_sidebar(settings: AISettings):
@@ -176,8 +355,10 @@ def render_sidebar(settings: AISettings):
         st.caption("Starting a new session clears the conversation, diagnostic notes, sources, steps, and measurements.")
 
         st.divider()
-        st.toggle("Simulated preview", key="preview_mode", value=not settings.api_key, on_change=change_preview_mode)
-    return details
+        st.toggle("Simulated preview", key="preview_mode", on_change=change_preview_mode)
+        api_configuration = st.container()
+        history = st.container()
+    return details, api_configuration, history
 
 
 def render_session_details(memory: DiagnosticMemory) -> None:
@@ -186,8 +367,8 @@ def render_session_details(memory: DiagnosticMemory) -> None:
     category = manual_category or detected_category
     if st.session_state.pending_diagnostic is not None:
         status = "Waiting for diagnostic permission"
-    elif memory.stage == Stage.RESOLVE:
-        status = "Review outcome"
+    elif memory.outcome != SessionOutcome.IN_PROGRESS:
+        status = memory.outcome.value
     elif memory.original_problem is not None:
         status = "In progress"
     elif category is not None:
@@ -247,8 +428,52 @@ def render_session_details(memory: DiagnosticMemory) -> None:
                     st.text(feedback.details)
         if memory.diagnostic_results:
             latest = memory.diagnostic_results[-1]
-            st.caption("Latest local measurement")
+            st.caption("Latest historical measurement" if latest.historical else "Latest local measurement")
             st.text(f"{DIAGNOSTIC_TOOLS[latest.tool_name].title} · {latest.result.collected_at}")
+
+
+def set_session_outcome(outcome: SessionOutcome) -> None:
+    memory = current_memory()
+    if outcome == SessionOutcome.IN_PROGRESS:
+        memory.reopen()
+        return
+    cancel_pending_diagnostic()
+    st.session_state.active_step = None
+    if outcome == SessionOutcome.RESOLVED:
+        memory.confirm_resolution("The user confirmed that the problem was resolved.")
+    else:
+        memory.mark_unresolved()
+
+
+def render_outcome_and_report(memory: DiagnosticMemory, secrets: tuple[str, ...]) -> None:
+    if memory.original_problem is None:
+        return
+    mode = current_mode()
+    with st.expander("Outcome and diagnostic report"):
+        if memory.outcome == SessionOutcome.ESCALATE:
+            st.markdown("**Professional assistance recommended**")
+            if memory.escalation_reason:
+                st.text(memory.escalation_reason)
+            st.caption("A technician can use the reported symptoms, measured results and steps already tried.")
+        elif memory.resolution_note:
+            st.text(memory.resolution_note)
+
+        if memory.outcome != SessionOutcome.RESOLVED:
+            st.button("Mark problem resolved", key="confirm-resolved", on_click=set_session_outcome, args=(SessionOutcome.RESOLVED,))
+        if memory.outcome == SessionOutcome.IN_PROGRESS:
+            st.button("Mark problem unresolved", key="mark-unresolved", on_click=set_session_outcome, args=(SessionOutcome.UNRESOLVED,))
+        else:
+            st.button("Reopen troubleshooting", key="reopen-troubleshooting", on_click=set_session_outcome, args=(SessionOutcome.IN_PROGRESS,))
+
+        report = build_session_report(
+            session_title(mode, memory, secrets), mode, st.session_state.category or memory.detected_category,
+            memory, st.session_state.messages, secrets=secrets,
+        )
+        st.caption("Review the report for personal details before sharing it.")
+        st.download_button(
+            "Download diagnostic report", key="download-diagnostic-report", data=report,
+            file_name="diagnostic-report-session.txt", mime="text/plain; charset=utf-8", on_click="ignore",
+        )
 
 
 def render_step_status() -> None:
@@ -323,32 +548,17 @@ def render_message(message: ChatMessage) -> None:
                 st.caption("General AI guidance · No knowledge base sources cited for this reply.")
 
 
-def format_diagnostic_value(value, unit: str) -> str:
-    if value is None:
-        return "Unavailable"
-    if unit == "gib":
-        return f"{value / BYTES_PER_GIB:,.2f} GiB"
-    if unit == "percent":
-        return f"{value:.1f}%"
-    if unit == "seconds":
-        return f"{value:.2f} s"
-    if unit == "boolean":
-        return "Yes" if value else "No"
-    if unit == "list":
-        return ", ".join(value) if value else "None reported"
-    if value == "not_tested":
-        return "Not tested"
-    return str(value)
-
-
-def render_diagnostic_result(tool: DiagnosticTool, result: DiagnosticResult) -> None:
+def render_diagnostic_result(tool: DiagnosticTool, result: DiagnosticResult, historical: bool = False) -> None:
+    if historical:
+        st.caption("Historical diagnostic · From a saved session")
     if result.status == "error":
         st.warning(f"Diagnostic could not complete. {result.error}")
         st.caption(f"Attempted {result.collected_at}")
         return
 
     status = "Completed" if result.status == "success" else "Partial result"
-    st.caption(f"{status} · Measured on this computer")
+    description = "Recorded measurement" if historical else "Measured on this computer"
+    st.caption(f"{status} · {description}")
     st.caption(f"Collected {result.collected_at}")
     if result.error:
         st.caption(result.error)
@@ -392,7 +602,7 @@ def render_diagnostic_card(message: ChatMessage) -> None:
             elif status == "cancelled":
                 st.caption("Cancelled · No diagnostic information collected")
             else:
-                render_diagnostic_result(tool, message["diagnostic_result"])
+                render_diagnostic_result(tool, message["diagnostic_result"], message.get("historical", False))
 
 
 def render_diagnostic_permission(tool: DiagnosticTool) -> None:
@@ -473,6 +683,21 @@ def live_user_reports() -> list[str]:
     ]
 
 
+def redact_reply(update: DiagnosticReply) -> DiagnosticReply:
+    secrets = session_secrets()
+
+    def clean(value):
+        if isinstance(value, str):
+            return redact_secrets(value, secrets)
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        return value
+
+    return DiagnosticReply.model_validate(clean(update.model_dump(mode="json")))
+
+
 def record_live_reply(
     update: DiagnosticReply,
     references: tuple[KnowledgeDocument, ...],
@@ -482,6 +707,7 @@ def record_live_reply(
     memory = st.session_state.diagnostics["live"]
     messages = st.session_state.messages
     previous_category = memory.detected_category
+    update = redact_reply(update)
     memory.apply(update, user_reports)
     message: ChatMessage = {
         "role": "assistant",
@@ -491,7 +717,7 @@ def record_live_reply(
     }
     confirmed_solved = feedback is not None and feedback.outcome == StepOutcome.SOLVED
     if confirmed_solved:
-        memory.stage = Stage.RESOLVE
+        memory.confirm_resolution(memory.resolution_note or "The user marked the problem solved.")
     if memory.stage == Stage.RESOLVE or (
         st.session_state.category is None and memory.detected_category != previous_category
     ):
@@ -509,7 +735,7 @@ def collect_pending_diagnostic(settings: AISettings) -> tuple[DiagnosticConsent,
     consent = st.session_state.pending_diagnostic
     if consent is None:
         return None
-    if st.session_state.preview_mode or not settings.api_key:
+    if st.session_state.preview_mode or not settings.api_key or consent.credential != credential_identity(settings):
         cancel_pending_diagnostic()
         return None
     if type(consent.decision) is not bool:
@@ -546,8 +772,10 @@ def interpret_diagnostic(settings: AISettings, consent: DiagnosticConsent, outco
         with st.spinner("Waiting for OpenAI to continue…", show_time=True):
             update = get_diagnostic_follow_up(settings, consent.request, outcome)
     except AIServiceError as error:
+        mark_authentication(settings, False)
         st.session_state.reply_error = str(error)
         return
+    mark_authentication(settings, True)
     record_live_reply(update, consent.references, live_user_reports())
 
 
@@ -591,10 +819,17 @@ def reply_to_pending_message(settings: AISettings) -> None:
             with st.spinner("Waiting for OpenAI…", show_time=True):
                 update = get_live_reply(settings, messages, category_label, memory, retrieval.documents)
         except AIServiceError as error:
+            mark_authentication(settings, False)
             st.session_state.reply_error = str(error)
             return
+        mark_authentication(settings, True)
         if isinstance(update, PendingDiagnostic):
-            st.session_state.pending_diagnostic = DiagnosticConsent(update, len(messages), retrieval.documents)
+            if memory.outcome == SessionOutcome.RESOLVED:
+                st.session_state.reply_error = "Reopen troubleshooting before running another diagnostic."
+                return
+            st.session_state.pending_diagnostic = DiagnosticConsent(
+                update, len(messages), retrieval.documents, credential_identity(settings),
+            )
             card: ChatMessage = {
                 "role": "diagnostic", "text": "", "mode": "live",
                 "diagnostic_status": "pending", "diagnostic_tool": update.tool_name,
@@ -620,7 +855,7 @@ def render_conversation(settings: AISettings) -> None:
                 "in this session. Leave out passwords and other sensitive details."
             )
         if live_key_missing:
-            st.warning(f"{MISSING_KEY} Turn on Simulated preview to continue without a key.")
+            st.warning(f"{MISSING_KEY} Open API configuration or turn on Simulated preview.")
         if not st.session_state.messages:
             st.markdown("**Tell us what’s happening.**")
             st.caption("For example, “My Wi-Fi disconnects during video calls.”")
@@ -665,9 +900,19 @@ def main() -> None:
     st.session_state.setdefault("active_step", None)
     st.session_state.setdefault("pending_diagnostic", None)
     st.session_state.setdefault("diagnostics", {"live": DiagnosticMemory(), "preview": DiagnosticMemory()})
+    st.session_state.setdefault("session_ids", new_session_ids())
+    st.session_state.setdefault("session_titles", {})
+    st.session_state.setdefault("history_enabled", False)
+    st.session_state.setdefault("history_error", None)
+    st.session_state.setdefault("saved_content", {})
+    st.session_state.setdefault("suppressed_saves", set())
 
-    settings = load_ai_settings()
-    details = render_sidebar(settings)
+    default_settings = load_ai_settings()
+    settings = get_session_ai_settings(default_settings)
+    st.session_state.setdefault("preview_mode", not settings.api_key)
+    secrets = session_secrets(default_settings)
+    store = SessionStore()
+    details, api_configuration, history = render_sidebar(settings)
     with st.container(key="support-intro"):
         st.markdown(":blue-badge[:material/desktop_windows: Windows PC support]")
         st.title("AI Personal Tech Support", anchor=False)
@@ -676,6 +921,12 @@ def main() -> None:
     render_conversation(settings)
     with details:
         render_session_details(current_memory())
+        render_outcome_and_report(current_memory(), secrets)
+    with api_configuration:
+        render_api_configuration(default_settings, settings, change_api_configuration)
+    persist_current_session(store, secrets)
+    with history:
+        render_session_history(store, secrets)
 
 
 if __name__ == "__main__":

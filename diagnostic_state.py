@@ -30,6 +30,13 @@ class Stage(StrEnum):
     RESOLVE = "Resolution or escalation"
 
 
+class SessionOutcome(StrEnum):
+    IN_PROGRESS = "Troubleshooting in progress"
+    RESOLVED = "Problem resolved"
+    UNRESOLVED = "Problem unresolved"
+    ESCALATE = "Professional assistance recommended"
+
+
 class ReportedFact(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -98,6 +105,12 @@ class DiagnosticReply(BaseModel):
             "give the exact function name. Use null for questions, manual steps, and result interpretation."
         )
     )
+    session_outcome: Literal[SessionOutcome.UNRESOLVED, SessionOutcome.ESCALATE] | None = Field(
+        description="A supported closing outcome, or null during active troubleshooting."
+    )
+    escalation_reason: str | None = Field(
+        description="Why professional assistance may help, grounded in this session, or null."
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -110,6 +123,8 @@ class DiagnosticReply(BaseModel):
             **data,
             "citation_ids": [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else [],
             "diagnostic_to_offer": data.get("diagnostic_to_offer"),
+            "session_outcome": data.get("session_outcome"),
+            "escalation_reason": data.get("escalation_reason"),
         }
 
 
@@ -124,6 +139,29 @@ class DiagnosticMemory:
     step_history: list[StepFeedback] = field(default_factory=list)
     diagnostic_results: list[DiagnosticRecord] = field(default_factory=list)
     declined_diagnostics: list[str] = field(default_factory=list)
+    outcome: SessionOutcome = SessionOutcome.IN_PROGRESS
+    resolution_note: str | None = None
+    escalation_reason: str | None = None
+
+    def confirm_resolution(self, note: str = "") -> None:
+        """Record the result of an explicit user action."""
+        self.outcome = SessionOutcome.RESOLVED
+        self.stage = Stage.RESOLVE
+        self.resolution_note = note.strip() or "User confirmed the problem was resolved."
+        self.escalation_reason = None
+
+    def mark_unresolved(self) -> None:
+        self.outcome = SessionOutcome.UNRESOLVED
+        self.stage = Stage.RESOLVE
+        self.resolution_note = None
+        self.escalation_reason = None
+
+    def reopen(self) -> None:
+        self.outcome = SessionOutcome.IN_PROGRESS
+        if self.stage == Stage.RESOLVE:
+            self.stage = Stage.GATHER if self.original_problem else Stage.IDENTIFY
+        self.resolution_note = None
+        self.escalation_reason = None
 
     def apply(self, reply: DiagnosticReply, user_reports: list[str]) -> None:
         """Apply one valid turn, keeping reported details until an explicit correction."""
@@ -133,6 +171,17 @@ class DiagnosticMemory:
 
         self.detected_category = reply.detected_category
         self.stage = reply.stage
+        if self.outcome != SessionOutcome.RESOLVED:
+            reason = (reply.escalation_reason or "").strip()
+            if reply.session_outcome == SessionOutcome.ESCALATE and reason:
+                self.outcome = SessionOutcome.ESCALATE
+                self.escalation_reason = reason
+            elif self.outcome != SessionOutcome.ESCALATE and (
+                reply.session_outcome is not None or reply.stage == Stage.RESOLVE
+            ):
+                self.mark_unresolved()
+        if self.outcome != SessionOutcome.IN_PROGRESS:
+            self.stage = Stage.RESOLVE
         for kind in FACT_LABELS:
             for fact in getattr(reply.new_facts, kind):
                 quote = fact.quote.strip()

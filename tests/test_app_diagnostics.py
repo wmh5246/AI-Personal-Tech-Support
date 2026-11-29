@@ -239,7 +239,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assert_no_consent_buttons()
         self.assertIn("Review the storage categories next.", self.visible_text())
         self.assertIn(step.title, self.visible_text())
-        self.assertTrue(self.app.get("link_button"))
+        self.assertTrue(any(message.get("link_button") for message in self.app.chat_message))
         metrics = {metric.value for metric in self.app.metric}
         for number in ("128", "96", "32"):
             with self.subTest(gib=number):

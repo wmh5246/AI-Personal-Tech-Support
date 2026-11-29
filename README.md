@@ -36,15 +36,19 @@ The commands call the virtual environment's Python directly, so they work withou
 ## Configure live AI
 
 1. Sign in to the OpenAI API platform, select your project, and create a secret API key. The key needs permission to use the Responses API and your chosen model. [OpenAI API key settings](https://platform.openai.com/api-keys)
-2. Create a local `.env` file in the repository root if you do not already have one.
+2. Launch the app, expand **API configuration**, paste your key into the masked field, and choose **Configure API key**. The key stays in the current browser session. **Replace API key** and **Disconnect API key** cancel any pending diagnostic approval.
+3. Send a troubleshooting message. The configuration panel distinguishes a configured key from one that has authenticated a successful live request. If access fails, check the key, model access, or API credits. **Simulated preview** works without any of these.
 
-   ```powershell
-   if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
-   notepad .env
-   ```
+### Use a local .env file instead
 
-3. In the local file, paste your key after `OPENAI_API_KEY=` and save. Git ignores `.env`. Keep the tracked `.env.example` key field blank.
-4. To use a different model, set `OPENAI_MODEL` in `.env` to a model your project can access that supports the Responses API and Structured Outputs. The default is `gpt-5.4-mini`. A PowerShell setting such as `$env:OPENAI_MODEL = 'gpt-5.4-mini'` takes precedence over the file for that terminal session. [GPT-5.4 mini model reference](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
+The app uses a key from `.env` when available at startup. A key entered in the sidebar overrides it for that browser session. After disconnecting or replacing a key, choose **Use .env key** to return to the file configuration.
+
+```powershell
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+Paste your key after `OPENAI_API_KEY=` in the local file. Git ignores `.env`. Keep the tracked `.env.example` key field blank. To select another model, set `OPENAI_MODEL` in `.env` to a model that supports the Responses API and Structured Outputs. The default is `gpt-5.4-mini`. A PowerShell setting such as `$env:OPENAI_MODEL = 'gpt-5.4-mini'` takes precedence for that terminal session. [GPT-5.4 mini model reference](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
 
 OpenAI API usage is billed separately from ChatGPT subscriptions. Live replies use input and output tokens, including recent live conversation history sent with each message. Check your API project billing and current model prices before using live mode. [API pricing](https://developers.openai.com/api/docs/pricing) · [OpenAI billing help](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform)
 
@@ -76,6 +80,22 @@ Open **Diagnostic notes** to review the original description, reported details, 
 A guided step shows a title, manual instructions, what to look for, and any safety warnings or prerequisites. Try the step only if it fits your situation. Use **Problem solved**, **Still having the problem**, or **Unable to complete this step** to report the outcome. You can type an optional description with any outcome. The app records your choice before requesting a follow-up, even if the request fails. An incomplete step stays unverified, and a confirmed result of **Problem solved** ends active guidance for that turn. Only the current step has feedback controls, while earlier steps and reported outcomes remain visible in the conversation.
 
 Troubleshooting actions are manual. When appropriate, the assistant starts with an observation or a reversible action and explains risks before more disruptive steps. The conversation can be reset locally at any time.
+
+### Keep a local session history
+
+Expand **Saved sessions** and enable **Save session history locally** to save conversations and approved diagnostic results in SQLite. Saving starts off in each browser session. The Windows database lives at `%LOCALAPPDATA%\AI Personal Tech Support\sessions.sqlite3`, outside the project. Live and simulated preview conversations are labeled and stored separately.
+
+The database is unencrypted and can contain personal information from the conversation. Turning saving off stops automatic saves and keeps previously saved records. To remove records, use **Delete selected session**, or confirm **Confirm deleting all saved sessions** and choose **Clear saved history**. Deleting an open record leaves the current conversation in memory. Start a new troubleshooting session to save a new record.
+
+Select a session and choose **Resume saved session** to restore chat, notes, citations, steps, outcomes, and diagnostic cards. Earlier readings retain their UTC timestamps and are labeled historical. Resuming makes no OpenAI request and restores no pending diagnostic approvals. A saved live session needs a configured key to send new messages. You can also rename a saved session without using OpenAI.
+
+If saved history becomes unreadable, you can continue troubleshooting with saving turned off. To start with an empty history, stop the app, move the history database and any matching SQLite sidecar files to a private backup folder, and start the app again. Enabling saving creates a new database on the next eligible session. The backup can still contain private data.
+
+### Confirm an outcome or download a report
+
+The session distinguishes troubleshooting in progress, a user-confirmed resolution, an unresolved problem, and a recommendation for professional assistance. Use **Problem solved** on a guided step or **Mark problem resolved** in **Outcome and diagnostic report** to confirm success. You can mark a problem unresolved or reopen troubleshooting. Escalation guidance explains why professional assistance may be appropriate and what a technician could review. The user decides whether to contact anyone.
+
+**Download diagnostic report** creates a plain-text summary locally. It separates user reports, validated measurements, and possible causes, and includes cited source URLs and recorded outcomes. The app applies credential redaction to saved content and reports. Review the report for personal details before sharing it. Report generation is available in simulated preview and requires no additional OpenAI request.
 
 ### Available diagnostics
 
@@ -136,6 +156,9 @@ Try these scenarios in the browser.
 | Open a new permission request, then switch to **Simulated preview** or click **New troubleshooting session**. | Preview cancels the pending request. A new session also clears earlier measurements. Neither action runs a diagnostic. |
 | Try sending a message made of only spaces. | The conversation stays unchanged. If the browser submits the message, the app asks for a description. |
 | Click **New troubleshooting session**. | The conversation, category, notes, retrieval status, source links, and steps clear. The stage returns to **Problem identification** and the status to **Ready to start**. |
+| In simulated preview, send a message and enable local saving. Stop Streamlit with **Ctrl+C**, run the launch command again, and open the app in a new browser session. Choose **Resume saved session**. | The saved preview conversation opens with no OpenAI request. Saving starts off in the new browser session. Rename it or delete it using **Saved sessions**. |
+| In a saved live session with a measured result, choose **Resume saved session**. | The card retains its collection time and is labeled historical. A new diagnostic requires a new consent request. |
+| After a troubleshooting step, mark the problem resolved or unresolved, then download the report. | The text file shows the chosen status, recorded outcomes, measurement timestamps, and cited documentation. The download requires no extra AI call. |
 
 Try each of these in a fresh live session and look for the expected title under **Knowledge retrieval**.
 

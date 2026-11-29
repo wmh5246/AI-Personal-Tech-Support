@@ -381,7 +381,7 @@ class AIServiceTests(unittest.TestCase):
             (reference_time - timedelta(minutes=10)).isoformat(),
             "Some measurements were unavailable.",
             {"active_adapters_detected": None, "adapters": [], "external_connectivity": "not_tested"},
-        ))
+        ), historical=True)
         self.memory.diagnostic_results.extend([network_measurement, *disk_measurements])
         self.memory.declined_diagnostics.append("get_system_info")
         self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
@@ -394,13 +394,18 @@ class AIServiceTests(unittest.TestCase):
         notes = json.loads(request["input"][0]["content"].split("\n", 1)[1])
         self.assertEqual(notes["diagnostic_context_at"], reference_time.isoformat())
         self.assertEqual(notes["diagnostic_results"], [
-            {"tool_name": record.tool_name, "result": record.result.as_payload()}
+            {
+                "tool_name": record.tool_name,
+                "result": record.result.as_payload(),
+                **({"historical": True} if record.historical else {}),
+            }
             for record in [network_measurement, *disk_measurements[-MAX_CONTEXT_MEASUREMENTS:]]
         ])
         self.assertEqual(self.memory.diagnostic_results, [network_measurement, *disk_measurements])
         self.assertEqual(notes["declined_diagnostics"], ["get_system_info"])
         self.assertIn("First reuse a recent successful measurement", request["instructions"])
         self.assertIn("Do not reoffer a declined tool", request["instructions"])
+        self.assertIn("Use it only as a dated observation", request["instructions"])
 
     def test_invalid_tool_requests_fail_safely(self):
         for items in [

@@ -35,6 +35,7 @@ class DiagnosticResult:
 class DiagnosticRecord:
     tool_name: str
     result: DiagnosticResult
+    historical: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,24 @@ class DiagnosticDisplayField:
     key: str
     label: str
     unit: str = ""
+
+
+def format_diagnostic_value(value, unit: str) -> str:
+    if value is None:
+        return "Unavailable"
+    if unit == "gib":
+        return f"{value / diagnostic_tools.BYTES_PER_GIB:,.2f} GiB"
+    if unit == "percent":
+        return f"{value:.1f}%"
+    if unit == "seconds":
+        return f"{value:.2f} s"
+    if unit == "boolean":
+        return "Yes" if value else "No"
+    if unit == "list":
+        return ", ".join(value) if value else "None reported"
+    if value == "not_tested":
+        return "Not tested"
+    return str(value)
 
 
 @dataclass(frozen=True)
