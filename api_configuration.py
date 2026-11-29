@@ -69,11 +69,9 @@ def render_api_configuration(
 ) -> None:
     """Render the masked key form and the status of the current configuration."""
     source = st.session_state.get(_SOURCE, "env")
-    with st.expander("API configuration"):
-        st.caption("Live AI requires an OpenAI API key and available API credits. Simulated preview is available without a key.")
-
+    with st.container(key="api-status"):
         if effective_settings.api_key:
-            st.text("Configured in this session" if source == "session" else "Configured from .env")
+            st.caption("Configured in this session" if source == "session" else "Configured from .env")
             authentication = st.session_state.get(_AUTHENTICATED)
             if authentication == (credential_identity(effective_settings), True):
                 st.caption("Authenticated by a successful live request.")
@@ -82,8 +80,10 @@ def render_api_configuration(
             else:
                 st.caption("Waiting for a successful live request to verify this key.")
         else:
-            st.text("API key not configured")
+            st.caption("API key not configured")
 
+    with st.expander("API configuration", icon=":material/key:"):
+        st.caption("Live AI requires an OpenAI API key and available API credits. Simulated preview is available without a key.")
         st.link_button("Create or manage OpenAI API keys", API_KEYS_URL)
         with st.form("api-key-form"):
             st.text_input("OpenAI API key", type="password", key=_DRAFT, max_chars=512, autocomplete="off")

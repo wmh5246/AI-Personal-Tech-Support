@@ -1,38 +1,62 @@
-/* Presentation for the named Streamlit containers, kept separate from app logic. */
+/* Named Streamlit containers define the workspace. Widget selectors are scoped to those containers. */
 [data-testid="stMainBlockContainer"] {
-    max-width: 72rem;
-    padding-top: 3rem;
+    max-width: 112rem;
+    padding: 3.75rem clamp(1.35rem, 3vw, 3rem) 3rem;
+}
+
+.st-key-sidebar-brand p {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    color: #e5efff;
+    font-size: 0.97rem;
+}
+
+.st-key-sidebar-brand span {
+    color: #84ceff;
+}
+
+.st-key-saved-sessions,
+.st-key-api-status {
+    gap: 0.45rem;
+}
+
+.st-key-welcome-screen {
+    max-width: 61rem;
+    margin: clamp(0.75rem, 5vh, 3.25rem) auto 0;
 }
 
 .st-key-support-intro {
-    padding: clamp(1.25rem, 4vw, 2.65rem);
-    border: 1px solid #2b4566;
+    padding: clamp(1.4rem, 3vw, 2.35rem);
+    border: 1px solid #2c4565;
     border-radius: 1rem;
-    background:
-        radial-gradient(ellipse at 90% 0%, #1c4575 0%, transparent 58%),
-        linear-gradient(120deg, #14243d, #101c31);
+    background: #13223a;
+}
+
+.st-key-support-intro h1,
+.st-key-session-heading h1 {
+    padding: 0;
+    letter-spacing: -0.028em;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
 }
 
 .st-key-support-intro h1 {
-    max-width: 18ch;
-    padding: 0;
-    font-size: clamp(2rem, 4.1vw, 3.5rem);
-    line-height: 1.08;
-    letter-spacing: -0.045em;
-    text-wrap: balance;
+    font-size: clamp(1.9rem, 3.3vw, 2.9rem);
 }
 
 .st-key-support-intro p {
-    color: #c5d6ef;
+    color: #ccdbef;
+}
+
+.st-key-support-intro > div:first-child p {
+    color: #a3daff;
+    font-weight: 600;
 }
 
 .st-key-quick-starts button {
-    min-height: 5.15rem;
-    padding: 0.75rem;
-    flex-direction: column;
-    align-items: flex-start;
-    justify-content: center;
-    text-align: left;
+    min-height: 4.35rem;
+    padding: 0.6rem 0.75rem;
     background: #152239;
 }
 
@@ -42,39 +66,109 @@
 }
 
 .st-key-quick-starts button[kind="secondary"] span {
-    color: #83d9ff;
+    color: #83ceff;
 }
 
 .st-key-quick-starts button[kind="primary"] {
     background: #183c69;
-    border: 1px solid #81d8ff;
-    color: #f2f8ff;
+    border-color: #81ceff;
 }
 
 .st-key-quick-starts button:hover,
 .st-key-quick-starts button:focus-visible {
-    border-color: #81d8ff;
+    border-color: #81ceff;
     color: #f2f8ff;
 }
 
-.st-key-conversation {
-    margin-top: 0.35rem;
+.st-key-welcome-screen [data-testid="stChatInput"] {
+    border: 1px solid #385676;
+    border-radius: 0.85rem;
+}
+
+.st-key-session-heading {
+    gap: 0.45rem;
+    padding: 0.15rem 0 1rem;
+    border-bottom: 1px solid #253650;
+}
+
+.st-key-session-heading h1 {
+    font-size: clamp(1.5rem, 2.1vw, 2.25rem);
+}
+
+.st-key-diagnostic-panel {
+    gap: 0.6rem;
+}
+
+.st-key-diagnostic-panel h3 {
+    padding-top: 0;
+    font-size: 1.05rem;
+}
+
+.st-key-panel-report {
+    padding-top: 0.7rem;
+    border-top: 1px solid #2b3c58;
+}
+
+.st-key-escalation-card {
+    border-left: 3px solid #efb66e;
 }
 
 .st-key-conversation [data-testid="stChatMessage"] {
-    border: 1px solid #2b3c58;
-    border-radius: 0.75rem;
+    border: 1px solid #263852;
+    border-radius: 0.85rem;
     background: #111e33;
 }
 
-:is(.st-key-conversation, .st-key-session-details) [data-testid="stText"],
-:is(.st-key-conversation, .st-key-session-details) [data-testid="stText"] pre {
+.st-key-workspace [data-testid="stCaptionContainer"] p {
+    color: #b5c6dd;
+}
+
+:is(.st-key-workspace, .st-key-saved-sessions) [data-testid="stText"],
+:is(.st-key-workspace, .st-key-saved-sessions) [data-testid="stText"] pre {
     font: inherit;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
 
-@media (max-width: 1050px) {
+.st-key-conversation [data-testid="stMetricValue"] {
+    font-size: clamp(1rem, 1.5vw, 1.35rem);
+}
+
+.st-key-conversation :is([data-testid="stMetricLabel"], [data-testid="stLinkButton"]) p {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+[data-testid="stBottomBlockContainer"] {
+    max-width: 112rem;
+    padding-inline: clamp(1.35rem, 3vw, 3rem);
+}
+
+@media (min-width: 1101px) {
+    /* Match the conversation's column ratio and keep the diagnostic panel beside long chats. */
+    [data-testid="stBottomBlockContainer"] .st-key-problem_input {
+        width: calc((100% - 2rem) * 0.7101);
+    }
+
+    .st-key-workspace > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:last-child {
+        position: sticky;
+        top: 1rem;
+        align-self: flex-start;
+        max-height: calc(100dvh - 12rem);
+        overflow-y: auto;
+    }
+}
+
+@media (max-width: 1100px) {
+    .st-key-workspace > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] {
+        flex-direction: column;
+    }
+
+    .st-key-workspace > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        flex: auto;
+        width: 100%;
+    }
+
     .st-key-quick-starts [data-testid="stHorizontalBlock"] {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -85,8 +179,12 @@
     }
 }
 
-@media (max-width: 550px) {
+@media (max-width: 610px) {
     .st-key-quick-starts [data-testid="stHorizontalBlock"] {
         grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .st-key-conversation [data-testid="stChatMessage"] {
+        padding: 0.7rem;
     }
 }

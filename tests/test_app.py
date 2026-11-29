@@ -43,13 +43,21 @@ class TroubleshootingAppTests(unittest.TestCase):
         self.app = AppTest.from_file(str(APP_PATH)).run()
         self.assertFalse(self.app.exception)
 
-    def assert_sidebar_contains(self, text):
-        self.assertTrue(any(text in item.value for item in self.app.sidebar.markdown))
+    def assert_workspace_contains(self, text):
+        self.assertTrue(any(text in item.value for item in self.app.main.markdown))
+
+    def assert_empty_workspace(self):
+        self.assertIsNone(self.app.session_state.category)
+        self.assertIsNone(self.app.session_state.last_retrieval)
+        for memory in self.app.session_state.diagnostics.values():
+            self.assertIsNone(memory.original_problem)
+            self.assertEqual(memory.stage, Stage.IDENTIFY)
+        self.assertFalse(any(panel.label == "Diagnostic notes" for panel in self.app.main.expander))
+        self.assertFalse(self.app.main.get("download_button"))
 
     def test_initial_screen(self):
         self.assertEqual(self.app.title[0].value, "AI Personal Tech Support")
-        self.assert_sidebar_contains("None selected")
-        self.assert_sidebar_contains("Ready to start")
+        self.assert_empty_workspace()
         self.assertEqual(len(self.app.chat_message), 0)
 
     def test_quick_starts_update_the_category_and_status(self):
@@ -64,8 +72,8 @@ class TroubleshootingAppTests(unittest.TestCase):
             with self.subTest(category=category):
                 self.app.button(key=f"category-{category}").click().run()
                 self.assertFalse(self.app.exception)
-                self.assert_sidebar_contains(label)
-                self.assert_sidebar_contains("Waiting for details")
+                self.assert_workspace_contains(label)
+                self.assert_workspace_contains("Waiting for details")
 
     def test_chat_uses_the_selected_category_and_retains_previous_turns(self):
         self.app.button(key="category-internet").click().run()
@@ -75,14 +83,15 @@ class TroubleshootingAppTests(unittest.TestCase):
         self.assertEqual(self.app.chat_message[0].text[0].value, "My Wi-Fi drops during calls.")
         self.assertIn("other devices", self.app.chat_message[1].text[0].value)
         self.assertIn("Simulated response", self.app.chat_message[1].caption[0].value)
-        self.assert_sidebar_contains("In progress")
+        self.assert_workspace_contains("In progress")
 
         self.app.chat_input[0].set_value("It also affects my phone.").run()
         self.app.button(key="category-storage").click().run()
         self.assertEqual(len(self.app.chat_message), 4)
         self.assertEqual(self.app.chat_message[0].text[0].value, "My Wi-Fi drops during calls.")
         self.assertEqual(self.app.chat_message[2].text[0].value, "It also affects my phone.")
-        self.assert_sidebar_contains("Storage")
+        self.assert_workspace_contains("Storage")
+        self.assertFalse(any(panel.label == "Diagnostic notes" for panel in self.app.sidebar.expander))
 
     def test_chat_accepts_a_problem_without_a_category_and_displays_plain_text(self):
         problem = "My screen shows <error> and **flashes**."
@@ -90,8 +99,8 @@ class TroubleshootingAppTests(unittest.TestCase):
         self.assertFalse(self.app.exception)
         self.assertEqual(self.app.chat_message[0].text[0].value, problem)
         self.assertIn("When did the problem start", self.app.chat_message[1].text[0].value)
-        self.assert_sidebar_contains("None selected")
-        self.assert_sidebar_contains("In progress")
+        self.assert_workspace_contains("None selected")
+        self.assert_workspace_contains("In progress")
 
     def test_invalid_input_does_not_add_messages(self):
         for problem in ("", "  \t\n ", "\u200b"):
@@ -119,13 +128,12 @@ class TroubleshootingAppTests(unittest.TestCase):
         self.assertFalse(self.app.exception)
         self.assertEqual(len(self.app.chat_message), 0)
         self.assertEqual(len(self.app.warning), 0)
-        self.assert_sidebar_contains("None selected")
-        self.assert_sidebar_contains("Ready to start")
+        self.assert_empty_workspace()
 
         self.app.chat_input[0].set_value("My PC overheats.").run()
         self.assertEqual(len(self.app.chat_message), 2)
         self.assertIn("particular game", self.app.chat_message[1].text[0].value)
-        self.assert_sidebar_contains("Overheating & Gaming")
+        self.assert_workspace_contains("Overheating & Gaming")
 
 
 class LiveAppTests(unittest.TestCase):
@@ -183,7 +191,7 @@ class LiveAppTests(unittest.TestCase):
         loader.assert_not_called()
         client.assert_not_called()
         self.assertEqual(app.chat_message[1].caption[0].value, "Simulated response · Placeholder")
-        self.assertIn("Not performed in simulated preview.", [item.value for item in app.sidebar.caption])
+        self.assertIn("Not performed in simulated preview.", [item.value for item in app.main.caption])
 
         app.toggle(key="preview_mode").set_value(False).run()
         client.assert_not_called()
@@ -237,27 +245,27 @@ class LiveAppTests(unittest.TestCase):
         ]
         app = AppTest.from_file(str(APP_PATH)).run()
         app.chat_input[0].set_value("My PC isn't right.").run()
-        self.assertIn("None selected", [item.value for item in app.sidebar.markdown])
-        self.assertIn("**Problem identification**", [item.value for item in app.sidebar.markdown])
+        self.assertIn("None selected", [item.value for item in app.main.markdown])
+        self.assertIn("**Problem identification**", [item.value for item in app.main.markdown])
 
         app.chat_input[0].set_value("Wi-Fi drops when I make video calls.").run()
         self.assertFalse(app.exception)
-        self.assertIn("Internet & Wi-Fi", [item.value for item in app.sidebar.markdown])
-        self.assertIn("**Guided troubleshooting**", [item.value for item in app.sidebar.markdown])
+        self.assertIn("Internet & Wi-Fi", [item.value for item in app.main.markdown])
+        self.assertIn("**Guided troubleshooting**", [item.value for item in app.main.markdown])
 
         app.button(key="category-storage").click().run()
-        self.assertIn("Storage", [item.value for item in app.sidebar.markdown])
+        self.assertIn("Storage", [item.value for item in app.main.markdown])
         self.assertEqual(create_response.call_count, 2)
         app.chat_input[0].set_value("I want to investigate the storage warning first.").run()
         self.assertIn("Manually selected category: Storage.", create_response.call_args.kwargs["instructions"])
-        self.assertIn("Storage", [item.value for item in app.sidebar.markdown])
-        self.assertIn("**Gathering diagnostic information**", [item.value for item in app.sidebar.markdown])
+        self.assertIn("Storage", [item.value for item in app.main.markdown])
+        self.assertIn("**Gathering diagnostic information**", [item.value for item in app.main.markdown])
         app.button(key="auto-category").click().run()
-        self.assertIn("Internet & Wi-Fi", [item.value for item in app.sidebar.markdown])
+        self.assertIn("Internet & Wi-Fi", [item.value for item in app.main.markdown])
         self.assertEqual(create_response.call_count, 3)
         app.chat_input[0].set_value("Wi-Fi is working again.").run()
-        self.assertIn("**Resolution or escalation**", [item.value for item in app.sidebar.markdown])
-        self.assertIn(":blue-badge[Problem unresolved]", [item.value for item in app.sidebar.markdown])
+        self.assertIn("**Resolution or escalation**", [item.value for item in app.main.markdown])
+        self.assertIn(":blue-badge[Problem unresolved]", [item.value for item in app.main.markdown])
         self.assertEqual(create_response.call_count, 4)
 
     def test_older_facts_stay_in_context_and_reset_clears_both_modes(self):
@@ -277,7 +285,7 @@ class LiveAppTests(unittest.TestCase):
         app = AppTest.from_file(str(APP_PATH)).run()
         original = "My Windows 11 laptop loses Wi-Fi."
         app.chat_input[0].set_value(original).run()
-        self.assertIn("• Windows 11", [item.value for item in app.sidebar.text])
+        self.assertIn("• Windows 11", [item.value for item in app.main.text])
         app.session_state["messages"].extend(
             {"role": "user", "text": f"Later note {i}.", "mode": "live"} for i in range(11)
         )
@@ -289,14 +297,17 @@ class LiveAppTests(unittest.TestCase):
         retained = json.loads(request[0]["content"].split("\n", 1)[1])
         self.assertEqual(retained["original_problem"], original)
         self.assertEqual(retained["facts"], {"system_information": ["Windows 11"]})
-        self.assertIn("• Windows 11", [item.value for item in app.sidebar.text])
+        self.assertIn("• Windows 11", [item.value for item in app.main.text])
 
         app.toggle(key="preview_mode").set_value(True).run()
         app.chat_input[0].set_value("My preview storage is full.").run()
         app.button(key="new-session").click().run()
         self.assertFalse(app.chat_message)
-        self.assertIn("**Problem identification**", [item.value for item in app.sidebar.markdown])
-        self.assertIn("None selected", [item.value for item in app.sidebar.markdown])
+        self.assertIsNone(app.session_state.category)
+        for memory in app.session_state.diagnostics.values():
+            self.assertEqual(memory.stage, Stage.IDENTIFY)
+            self.assertEqual(memory.facts, {})
+        self.assertFalse(any(panel.label == "Diagnostic notes" for panel in app.main.expander))
 
         app.toggle(key="preview_mode").set_value(False).run()
         app.chat_input[0].set_value("My PC has an issue.").run()
@@ -325,8 +336,8 @@ class LiveAppTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(len(app.chat_message), 3)
         self.assertIn("did not return a usable reply", app.error[0].value)
-        self.assertIn("**Gathering diagnostic information**", [item.value for item in app.sidebar.markdown])
-        self.assertIn("• low disk space", [item.value for item in app.sidebar.text])
+        self.assertIn("**Gathering diagnostic information**", [item.value for item in app.main.markdown])
+        self.assertIn("• low disk space", [item.value for item in app.main.text])
         self.assertEqual(create_response.call_count, 2)
 
     def test_live_retrieval_sends_reference_data_and_shows_the_current_titles(self):
@@ -335,12 +346,13 @@ class LiveAppTests(unittest.TestCase):
         create_response = client.return_value.__enter__.return_value.responses.create
         create_response.return_value = live_response("Watch the Wi-Fi icon during a call.", "internet", Stage.GUIDE)
         app = AppTest.from_file(str(APP_PATH)).run()
-        self.assertIn("Not performed yet.", [item.value for item in app.sidebar.caption])
+        self.assertIsNone(app.session_state.last_retrieval)
+        self.assertFalse(any(panel.label.startswith("Retrieved references") for panel in app.main.expander))
 
         problem = "My Wi-Fi disconnects during video calls."
         app.chat_input[0].set_value(problem).run()
         self.assertFalse(app.exception)
-        self.assertIn("• Wi-Fi drops during calls or streaming", [item.value for item in app.sidebar.text])
+        self.assertIn("• Wi-Fi drops during calls or streaming", [item.value for item in app.main.text])
         request = create_response.call_args.kwargs
         self.assertTrue(request["text"]["format"]["strict"])
         self.assertEqual(request["input"][-1], {"role": "user", "content": problem})
@@ -358,8 +370,9 @@ class LiveAppTests(unittest.TestCase):
         app.run()
         create_response.assert_called_once()
         app.button(key="new-session").click().run()
-        self.assertIn("Not performed yet.", [item.value for item in app.sidebar.caption])
-        self.assertNotIn("• Wi-Fi drops during calls or streaming", [item.value for item in app.sidebar.text])
+        self.assertIsNone(app.session_state.last_retrieval)
+        self.assertFalse(any(panel.label.startswith("Retrieved references") for panel in app.main.expander))
+        self.assertNotIn("• Wi-Fi drops during calls or streaming", [item.value for item in app.main.text])
 
     def test_no_match_and_unavailable_corpus_allow_a_regular_live_reply(self):
         self.enterContext(patch("ai_service.load_ai_settings", return_value=AISettings(api_key="mock-key")))
@@ -370,7 +383,7 @@ class LiveAppTests(unittest.TestCase):
         app = AppTest.from_file(str(APP_PATH)).run()
 
         app.chat_input[0].set_value("My PC is acting up.").run()
-        self.assertIn("Search completed. No relevant entries found.", [item.value for item in app.sidebar.caption])
+        self.assertIn("Search completed. No relevant entries found.", [item.value for item in app.main.caption])
         self.assertEqual(len(app.chat_message), 2)
         self.assertEqual(len(create_response.call_args.kwargs["input"]), 2)
 
@@ -379,7 +392,7 @@ class LiveAppTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertIn(
             "Local knowledge base unavailable. Live chat can continue with general guidance.",
-            [item.value for item in app.sidebar.caption],
+            [item.value for item in app.main.caption],
         )
         self.assertEqual(len(app.chat_message), 4)
         self.assertEqual(len(create_response.call_args.kwargs["input"]), 4)
@@ -398,7 +411,7 @@ class MilestoneSixAppTests(unittest.TestCase):
         self.assertFalse(self.app.exception)
 
     def assert_category(self, label):
-        self.assertIn(label, [item.value for item in self.app.sidebar.markdown])
+        self.assertIn(label, [item.value for item in self.app.main.markdown])
 
     def test_general_troubleshooting_is_distinct_from_ambiguity(self):
         self.create_response.side_effect = [
@@ -408,11 +421,11 @@ class MilestoneSixAppTests(unittest.TestCase):
         self.submit("My PC has a problem.")
         self.assert_category("None selected")
         self.assertIn("What are you seeing?", self.app.chat_message[1].text[0].value)
-        self.assertIn("**Problem identification**", [item.value for item in self.app.sidebar.markdown])
+        self.assertIn("**Problem identification**", [item.value for item in self.app.main.markdown])
         self.submit("The USB printer refuses to print.")
         self.assert_category("General Troubleshooting")
-        self.assertIn("**Gathering diagnostic information**", [item.value for item in self.app.sidebar.markdown])
-        self.assertIn("Search completed. No relevant entries found.", [item.value for item in self.app.sidebar.caption])
+        self.assertIn("**Gathering diagnostic information**", [item.value for item in self.app.main.markdown])
+        self.assertIn("Search completed. No relevant entries found.", [item.value for item in self.app.main.caption])
         self.assertEqual(len([button for button in self.app.button if button.key.startswith("category-")]), 5)
         self.assertEqual(self.create_response.call_count, 2)
 
@@ -452,7 +465,7 @@ class MilestoneSixAppTests(unittest.TestCase):
         self.app.button(key="category-audio").click().run()
         self.submit("The sound is back. What I want to look at now is a failed Windows update.")
         self.assert_category("Audio & Drivers")
-        self.assertIn("Auto-detected: General Troubleshooting", [item.value for item in self.app.sidebar.caption])
+        self.assertIn("Auto-detected: General Troubleshooting", [item.value for item in self.app.main.caption])
         self.assertIn("Manually selected category: Audio & Drivers.", self.create_response.call_args.kwargs["instructions"])
         self.app.button(key="auto-category").click().run()
         self.assert_category("General Troubleshooting")
@@ -500,7 +513,7 @@ class MilestoneSixAppTests(unittest.TestCase):
                     live_response("Thanks for your result.", "audio", Stage.GUIDE, step=next_step),
                 ]
                 self.submit("My headphones have no sound.")
-                self.assertIn("Current step", [item.value for item in self.app.sidebar.caption])
+                self.assertIn("Current step", [item.value for item in self.app.main.caption])
                 self.app.text_input(key="step-details-1").set_value("The output list was visible.")
                 self.app.button(key=f"step-feedback-1-{outcome.name}").click().run()
                 self.assertFalse(self.app.exception)

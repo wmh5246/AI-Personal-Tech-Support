@@ -13,7 +13,7 @@ from diagnostic_registry import DiagnosticRecord, DiagnosticResult
 from diagnostic_state import DiagnosticMemory, GuidedStep, SessionOutcome, Stage, StepFeedback, StepOutcome
 from diagnostic_tools import BYTES_PER_GIB
 from knowledge_base import load_knowledge_base
-from session_store import SessionStore, SessionStoreError, capture_session, default_db_path, title_from_problem
+from session_store import SessionSnapshot, SessionStore, SessionStoreError, capture_session, default_db_path, title_from_problem
 
 
 class SessionStoreTests(unittest.TestCase):
@@ -42,6 +42,13 @@ class SessionStoreTests(unittest.TestCase):
         with patch.dict(os.environ, {"LOCALAPPDATA": str(self.path.parent)}):
             self.assertEqual(default_db_path(), self.path.parent / "AI Personal Tech Support" / "sessions.sqlite3")
         self.assertFalse(self.path.parent.exists())
+
+    def test_long_titles_keep_whole_words_and_mark_omissions(self):
+        problem = "Laptop shuts down while gaming during a Windows update."
+        self.assertEqual(title_from_problem(problem, max_length=26), "Laptop shuts down while…")
+        self.assertEqual(title_from_problem(problem, max_length=24), "Laptop shuts down while…")
+        self.assertEqual(title_from_problem("performancecounter", max_length=8), "perform…")
+        self.assertEqual(title_from_problem("  My   manually chosen title "), "My manually chosen title")
 
     def test_sessions_survive_new_store_instances_and_crud_keeps_distinct_rows(self):
         snapshot = self._preview()
@@ -131,6 +138,25 @@ class SessionStoreTests(unittest.TestCase):
         messages, restored = loaded.restore()
         self.assertIn("[redacted credential]", messages[0]["text"])
         self.assertIn("[redacted credential]", restored.possible_causes[0])
+
+    def test_escalation_marker_survives_storage_for_the_marked_assistant_reply(self):
+        memory = DiagnosticMemory(outcome=SessionOutcome.ESCALATE, escalation_reason="Reported hardware risk.")
+        messages = [
+            {"role": "user", "mode": "live", "text": "There is a burning smell."},
+            {"role": "assistant", "mode": "live", "text": "Stop using the laptop.", "escalation": True},
+            {"role": "assistant", "mode": "live", "text": "Ask the repair shop for a written estimate."},
+        ]
+        snapshot = capture_session("live", None, memory, messages)
+        self.store.save("escalation", "Laptop inspection", snapshot)
+        saved = self.store.get("escalation").snapshot
+        restored, _ = saved.restore()
+        self.assertEqual(restored, messages)
+
+        old_payload = saved.model_dump(mode="json")
+        for message in old_payload["messages"]:
+            del message["escalation"]
+        legacy, _ = SessionSnapshot.model_validate(old_payload).restore()
+        self.assertTrue(all("escalation" not in message for message in legacy))
 
     def test_network_payload_is_validated_and_failed_diagnostics_keep_only_safe_errors(self):
         collected = "2026-01-01T12:00:00+00:00"

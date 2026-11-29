@@ -8,7 +8,9 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 from ai_service import AISettings
-from diagnostic_state import SessionOutcome
+from app import delete_saved_session
+from diagnostic_state import DiagnosticReply, SessionOutcome, Stage
+from session_report import get_escalation_advice
 from session_store import SessionStore
 from test_app_diagnostics import MEASUREMENT, assistant_reply, tool_request
 
@@ -65,15 +67,44 @@ class AppSessionTests(unittest.TestCase):
         app.run()
         self.assertEqual(self.store.list(), [])
 
+    def test_history_distinguishes_sessions_with_the_same_condensed_title(self):
+        app = self.start()
+        app.toggle(key="history_enabled").set_value(True).run()
+        problem = "My Windows display flickers after the laptop wakes from sleep."
+        app.chat_input[0].set_value(problem).run()
+        first = self.store.list()[0]
+        app.button(key="new-session").click().run()
+        app.chat_input[0].set_value(problem).run()
+        self.assertFalse(app.exception)
+
+        selector = app.sidebar.selectbox[0]
+        self.assertEqual(len(selector.options), 2)
+        self.assertEqual(len(set(selector.options)), 2)
+        self.assertTrue(all("… · Preview" in label for label in selector.options))
+        selector.select(first.session_id).run()
+        app.button(key="resume-saved-session").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state.session_ids["preview"], first.session_id)
+        self.client.assert_not_called()
+
     def test_deleting_a_saved_session_prevents_another_open_tab_from_recreating_it(self):
         first = self.start()
         first.toggle(key="history_enabled").set_value(True).run()
         first.chat_input[0].set_value("My display flickers.").run()
+        saved = self.store.list()[0]
         second = self.start()
         second.button(key="resume-saved-session").click().run()
         second.toggle(key="history_enabled").set_value(True).run()
 
-        next(button for button in first.button if button.label == "Delete selected session").click().run()
+        delete = first.button(key="delete-saved-session")
+        self.assertTrue(delete.proto.disabled)
+        # A stale click must still leave the record intact while confirmation is unchecked.
+        with patch("app.st.session_state", first.session_state):
+            delete_saved_session(self.store, saved.session_id)
+        self.assertEqual(self.store.list(), [saved])
+        first.checkbox(key=f"confirm-delete-session-{saved.session_id}").set_value(True).run()
+        self.assertFalse(first.button(key="delete-saved-session").proto.disabled)
+        first.button(key="delete-saved-session").click().run()
         self.assertEqual(self.store.list(), [])
 
         second.chat_input[0].set_value("It flickers after startup.").run()
@@ -112,6 +143,63 @@ class AppSessionTests(unittest.TestCase):
         app.button(key="confirm-resolved").click().run()
         self.assertEqual(app.session_state.diagnostics["live"].outcome, SessionOutcome.RESOLVED)
         self.assertEqual(self.responses.call_count, 2)
+
+    def test_escalation_surfaces_recorded_advice_and_both_report_buttons_after_restore(self):
+        self.settings.return_value = AISettings(SYNTHETIC_KEY)
+        first_advice = "Stop using the laptop and contact a repair professional."
+        latest_advice = "If safe, turn the laptop off and unplug the charger."
+        later_reply = "A technician may ask when the smell started."
+
+        def escalation_reply(advice, reason):
+            response = assistant_reply(advice, stage=Stage.RESOLVE, category="gaming")
+            reply = DiagnosticReply.model_validate_json(response.output_text)
+            response.output_text = reply.model_copy(update={
+                "session_outcome": SessionOutcome.ESCALATE,
+                "escalation_reason": reason,
+            }).model_dump_json()
+            return response
+
+        latest_reason = "The user reported a burning smell and a hot charger."
+        self.responses.side_effect = [
+            escalation_reply(first_advice, "The user reported a burning smell."),
+            escalation_reply(latest_advice, latest_reason),
+            assistant_reply(later_reply, stage=Stage.EVALUATE, category="gaming"),
+        ]
+        app = self.start()
+        app.toggle(key="history_enabled").set_value(True).run()
+        for problem in (
+            "There is a burning smell when the laptop runs.",
+            "The charger feels hot, too.",
+            "What information will the repair shop need?",
+        ):
+            app.chat_input[0].set_value(problem).run()
+            self.assertFalse(app.exception)
+
+        def assert_escalation(current_app):
+            self.assertEqual(current_app.session_state.diagnostics["live"].escalation_reason, latest_reason)
+            self.assertEqual(get_escalation_advice(current_app.session_state.messages, "live"), (latest_advice,))
+            card = current_app.main.container(key="escalation-card")
+            self.assertIn("Professional assistance recommended", [item.value for item in card.warning])
+            card_text = [item.value for item in card.text]
+            self.assertIn(latest_reason, card_text)
+            self.assertIn(latest_advice, card_text)
+            self.assertNotIn(first_advice, card_text)
+            self.assertNotIn(later_reply, card_text)
+            panel = current_app.main.container(key="diagnostic-panel")
+            primary = panel.get("download_button")
+            contextual = card.get("download_button")
+            self.assertEqual([item.key for item in primary], ["download-diagnostic-report"])
+            self.assertEqual([item.key for item in contextual], ["download-escalation-report"])
+            self.assertTrue(primary[0].proto.ignore_rerun)
+            self.assertTrue(contextual[0].proto.ignore_rerun)
+
+        assert_escalation(app)
+        restored = self.start()
+        restored.button(key="resume-saved-session").click().run()
+        self.assertFalse(restored.exception)
+        assert_escalation(restored)
+        self.assertEqual(self.responses.call_count, 3)
+        self.assertIsNone(restored.session_state.pending_diagnostic)
 
     def test_replacing_key_cancels_pending_diagnostic_and_stale_approval(self):
         from app import submit_diagnostic_decision

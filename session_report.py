@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from diagnostic_registry import DIAGNOSTIC_TOOLS, DiagnosticRecord, format_diagnostic_value
-from diagnostic_state import Category, DiagnosticMemory, FACT_LABELS, SessionOutcome, StepOutcome
+from diagnostic_state import Category, DiagnosticMemory, FACT_LABELS, GuidedStep, SessionOutcome, StepOutcome
 from knowledge_base import KnowledgeBaseError, KnowledgeDocument, load_knowledge_base, resolve_citations
 from privacy import redact_secrets
 from troubleshooting import CATEGORY_LABELS
@@ -39,6 +39,24 @@ def _cited_documents(messages: Sequence[Mapping[str, object]], mode: str) -> tup
         return resolve_citations(ids, load_knowledge_base().documents)
     except KnowledgeBaseError:
         return ()
+
+
+def get_escalation_advice(messages: Sequence[Mapping[str, object]], mode: str) -> tuple[str, ...]:
+    """Return the recorded guidance from the turn that recommended professional help."""
+    if mode != "live":
+        return ()
+    for message in reversed(messages):
+        if message.get("role") != "assistant" or message.get("mode") != mode or message.get("escalation") is not True:
+            continue
+        advice = []
+        text = message.get("text")
+        if isinstance(text, str) and text.strip():
+            advice.append(text.strip())
+        step = message.get("step")
+        if isinstance(step, GuidedStep):
+            advice.extend(part for part in (step.instructions, step.safety) if part and part.strip())
+        return tuple(dict.fromkeys(advice))
+    return ()
 
 
 def _add_measurement(lines: list[str], record: DiagnosticRecord) -> None:
@@ -80,8 +98,11 @@ def build_session_report(
     report_time = (generated_at or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="seconds")
     category = category or memory.detected_category
     mode_label = "Simulated preview · Example guidance" if mode == "preview" else "Live troubleshooting"
+    heading = "AI Personal Tech Support · Diagnostic session report"
     lines = [
-        "AI Personal Tech Support · Diagnostic session report",
+        heading,
+        "=" * len(heading),
+        "",
         f"Session · {_one_line(title)}",
         f"Generated · {report_time}",
         f"Mode · {mode_label}",
@@ -96,6 +117,15 @@ def build_session_report(
         lines.extend([f"- {item}" for item in items] or ["- None recorded."])
 
     section("Original problem (user report)", (memory.original_problem or "",))
+    if memory.outcome == SessionOutcome.RESOLVED and memory.resolution_note:
+        section("Resolution confirmed by the user", (memory.resolution_note,))
+    if memory.outcome == SessionOutcome.ESCALATE and memory.escalation_reason:
+        section("Escalation guidance (AI recommendation)", (memory.escalation_reason,))
+        advice = get_escalation_advice(messages, mode)
+        if advice:
+            section("Advice from the escalation reply (AI recommendation)", advice)
+        lines.extend(("", "If you contact a technician, share the relevant symptoms, dated readings, steps tried, and outcomes below."))
+
     for key in ("symptoms", "system_information", "recent_changes"):
         section(f"User reports · {FACT_LABELS[key]}", memory.facts.get(key, ()))
     lines.extend(("", "Measured diagnostic results"))
@@ -120,11 +150,6 @@ def build_session_report(
     section("User-reported outcomes", dict.fromkeys(outcomes))
     section("Possible causes (AI hypotheses)", memory.possible_causes)
     section("Unresolved questions", memory.unresolved_questions)
-    if memory.outcome == SessionOutcome.RESOLVED and memory.resolution_note:
-        section("Resolution confirmed by the user", (memory.resolution_note,))
-    if memory.outcome == SessionOutcome.ESCALATE and memory.escalation_reason:
-        section("Escalation guidance (AI recommendation)", (memory.escalation_reason,))
-        lines.append("If you contact a technician, share the relevant symptoms, dated readings, steps tried, and outcomes above.")
 
     lines.extend(("", "Cited documentation"))
     citations = _cited_documents(messages, mode)

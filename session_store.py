@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, model_validator
 
 from diagnostic_registry import DIAGNOSTIC_TOOLS, SAFE_ERRORS, DiagnosticRecord, DiagnosticResult
 from diagnostic_state import Category, DiagnosticMemory, FactKind, GuidedStep, SessionOutcome, Stage, StepFeedback, StepOutcome
@@ -89,12 +89,15 @@ class _StoredMessage(_StoredData):
     citation_ids: list[CitationId] = Field(default_factory=list)
     step: GuidedStep | None = None
     feedback: _StoredFeedback | None = None
+    escalation: StrictBool = False
     diagnostic_status: DiagnosticStatus | None = None
     diagnostic_tool: StrictStr | None = None
     diagnostic_result: _StoredResult | None = None
 
     @model_validator(mode="after")
     def validate_shape(self):
+        if self.escalation and self.role != "assistant":
+            raise ValueError("Escalation guidance must be an assistant reply.")
         if self.role == "diagnostic":
             if (
                 self.text or self.citation_ids or self.step is not None or self.feedback is not None
@@ -157,6 +160,8 @@ class SessionSnapshot(_StoredData):
                 message["step"] = entry.step
             if entry.feedback is not None:
                 message["feedback"] = entry.feedback.restore()
+            if entry.escalation:
+                message["escalation"] = True
             if entry.role == "diagnostic":
                 message["diagnostic_status"] = entry.diagnostic_status
                 message["diagnostic_tool"] = entry.diagnostic_tool
@@ -187,8 +192,10 @@ class SessionSnapshot(_StoredData):
 
     @model_validator(mode="after")
     def validate_preview(self):
-        if self.mode == "preview" and any(message.role == "diagnostic" or message.citation_ids for message in self.messages):
-            raise ValueError("Preview sessions have no live measurements or sources.")
+        if self.mode == "preview" and any(
+            message.role == "diagnostic" or message.citation_ids or message.escalation for message in self.messages
+        ):
+            raise ValueError("Preview sessions have no live measurements, sources, or escalation advice.")
         return self
 
 
@@ -230,6 +237,8 @@ def _capture_message(message: Mapping[str, object]) -> dict:
             data["step"] = message["step"].model_dump()
         if "feedback" in message:
             data["feedback"] = asdict(message["feedback"])
+        if role == "assistant" and message.get("escalation") is True:
+            data["escalation"] = True
     return data
 
 
@@ -265,11 +274,19 @@ def capture_session(
         raise SessionStoreError("This session could not be prepared for local history.") from None
 
 
-def title_from_problem(problem: str | None, secrets: Iterable[str] = ()) -> str:
+def title_from_problem(
+    problem: str | None, secrets: Iterable[str] = (), *, max_length: int = MAX_TITLE_LENGTH,
+) -> str:
+    """Use a readable first line for an automatic title or compact history label."""
     redacted = redact_secrets(problem or "", secrets)
     first_line = next((line for line in redacted.splitlines() if line.strip()), "")
-    title = " ".join(first_line.split())
-    return title[:MAX_TITLE_LENGTH].rstrip() or "Troubleshooting session"
+    title = " ".join(first_line.split()) or "Troubleshooting session"
+    if len(title) <= max_length:
+        return title
+    prefix = title[:max_length - 1]
+    if title[max_length - 1] != " ":
+        prefix = prefix.rpartition(" ")[0] or prefix
+    return f"{prefix.rstrip()}…"
 
 
 def default_db_path() -> Path:

@@ -11,6 +11,7 @@ from diagnostic_state import (
     DiagnosticMemory,
     DiagnosticReply,
     FactUpdates,
+    GuidedStep,
     SessionOutcome,
     Stage,
     StepFeedback,
@@ -137,6 +138,50 @@ class SessionReportTests(unittest.TestCase):
         self.assertNotIn("untrusted.invalid", report)
         self.assertEqual(report.count(original_source.source_url), 1)
         self.assertNotIn("Resolution confirmed by the user", report)
+
+    def test_escalation_export_preserves_recorded_advice_and_redacts_its_private_text(self):
+        key = "synthetic-report-configuration"
+        memory = DiagnosticMemory(
+            original_problem="My laptop smells like burning plastic.",
+            facts={"symptoms": ["It smells like burning plastic."]},
+            stage=Stage.RESOLVE,
+            outcome=SessionOutcome.ESCALATE,
+            escalation_reason="The reported smell warrants a hardware inspection.",
+        )
+        action = GuidedStep(
+            title="Stop using the laptop",
+            instructions="Turn the laptop off if you can do so safely.",
+            expected="The laptop is switched off.",
+            safety="Do not turn it back on to test it.",
+        )
+        messages = [
+            {"role": "assistant", "mode": "live", "text": "Earlier escalation reply.", "escalation": True},
+            {"role": "assistant", "mode": "live", "text": f"Stop using the laptop. {key} user@example.com",
+             "step": action, "escalation": True},
+            {"role": "assistant", "mode": "preview", "text": "A simulated reply.", "escalation": True},
+            {"role": "user", "mode": "live", "text": "User message.", "escalation": True},
+            {"role": "assistant", "mode": "live", "text": "A later question."},
+        ]
+        report = build_session_report("Unusual laptop smell", "live", None, memory, messages, secrets=(key,))
+        advice_heading = "Advice from the escalation reply (AI recommendation)"
+        self.assertIn(advice_heading, report)
+        self.assertLess(report.index(advice_heading), report.index("Measured diagnostic results"))
+        self.assertIn("Stop using the laptop.", report)
+        self.assertIn(action.instructions, report)
+        self.assertIn(action.safety, report)
+        self.assertIn("User reports · Reported symptoms\n- It smells like burning plastic.", report)
+        self.assertIn("[redacted personal information]", report)
+        for excluded in (action.expected, "Earlier escalation reply.", "A simulated reply.", "User message.",
+                         "A later question.", key, "user@example.com"):
+            self.assertNotIn(excluded, report)
+
+    def test_legacy_escalated_session_reports_reason_without_guessing_which_reply_was_advice(self):
+        memory = DiagnosticMemory(outcome=SessionOutcome.ESCALATE, escalation_reason="Seek a hardware inspection.")
+        messages = [{"role": "assistant", "mode": "live", "text": "A separately recorded reply."}]
+        report = build_session_report("Laptop problem", "live", None, memory, messages)
+        self.assertIn("Seek a hardware inspection.", report)
+        self.assertNotIn("Advice from the escalation reply", report)
+        self.assertNotIn("A separately recorded reply.", report)
 
     def test_preview_report_omits_measurements_and_scrubs_private_text(self):
         key = "ui-entered-test-credential"

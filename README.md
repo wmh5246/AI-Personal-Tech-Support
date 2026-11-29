@@ -2,7 +2,7 @@
 
 AI Personal Tech Support is an individual IST 440W capstone for ordinary Windows PC users. It provides a local help desk interface with beginner-friendly AI replies and an optional scripted preview.
 
-You can describe any Windows PC problem or choose one of five quick starts for Internet & Wi-Fi, Slow PC, Storage, Audio & Drivers, or Overheating & Gaming. Live replies can cite official support pages, guide you through one manual step at a time, and offer read-only Windows diagnostics with your permission. The sidebar shows the current category, diagnostic stage, and notes. **New troubleshooting session** clears the chat, category, notes, sources, steps, and measurements.
+You can describe any Windows PC problem or choose one of five quick starts for Internet & Wi-Fi, Slow PC, Storage, Audio & Drivers, or Overheating & Gaming. Live replies can cite official support pages, guide you through one manual step at a time, and offer read-only Windows diagnostics with your permission.
 
 ## Windows prerequisites
 
@@ -37,7 +37,7 @@ The commands call the virtual environment's Python directly, so they work withou
 
 1. Sign in to the OpenAI API platform, select your project, and create a secret API key. The key needs permission to use the Responses API and your chosen model. [OpenAI API key settings](https://platform.openai.com/api-keys)
 2. Launch the app, expand **API configuration**, paste your key into the masked field, and choose **Configure API key**. The key stays in the current browser session. **Replace API key** and **Disconnect API key** cancel any pending diagnostic approval.
-3. Send a troubleshooting message. The configuration panel distinguishes a configured key from one that has authenticated a successful live request. If access fails, check the key, model access, or API credits. **Simulated preview** works without any of these.
+3. Send a troubleshooting message. The status above **API configuration** distinguishes a configured key from one that has authenticated a successful live request. If access fails, check the key, model access, or API credits. **Simulated preview** works without any of these.
 
 ### Use a local .env file instead
 
@@ -62,18 +62,26 @@ Run this from the project root, then open the local URL printed in PowerShell. T
 
 Keep PowerShell open while using the app. Press **Ctrl+C** in that window to stop it. To choose a specific available port, append an option such as `--server.port 8502` to the launch command.
 
+### Find your way around
+
+The homepage shows the current reply mode, a problem input, and five **Quick starts**. Sending the first message opens the troubleshooting workspace.
+
+- The **left sidebar** holds **New troubleshooting session**, **Saved sessions**, the reply mode switch, **API configuration**, and **History & privacy**. Starting a new session clears the active chat, category, notes, sources, steps, and measurements.
+- The **conversation** shows the session title, status, replies, numbered citations, guided steps, diagnostic requests and results, and the outcome. The chat input stays at the bottom as the session grows.
+- **Session details** shows the category and stage, diagnostic notes, troubleshooting activity, measurement summaries, retrieved references, and the report download. This panel sits to the right of the conversation on wide windows and below it on smaller ones.
+
 ### Choose a reply mode
 
-- **Live AI.** The app starts in live mode when a key is configured. The app searches the bundled knowledge base locally. Sending a chat message or step feedback shares up to 11 recent live-mode messages, retained diagnostic notes and step outcomes, any manual category selection, matching reference summaries, and a bounded set of recent approved diagnostic results with OpenAI. Leave out passwords and other sensitive information. The first request can return structured guidance or propose a diagnostic. Each request is capped at 1,000 output tokens with no automatic retries.
+- **Live AI.** The app starts in live mode when a key is configured. The app searches the bundled knowledge base locally. Sending a chat message or step feedback shares up to 11 recent live-mode messages, retained diagnostic notes and step outcomes, any manual category selection, matching reference summaries, and a bounded set of recent approved diagnostic results with OpenAI. See **What is shared with OpenAI?** in the workspace for the disclosure. Leave out passwords and other sensitive information. The first request can return structured guidance or propose a diagnostic. Each request is capped at 1,000 output tokens with no automatic retries.
 - **Simulated preview.** Turn on **Simulated preview** in the sidebar to use local keyword matching and scripted replies. Preview is the default when the key is missing. It bypasses knowledge retrieval, local diagnostics, and OpenAI. Preview messages and notes stay local, including when you switch back to live mode.
 
 ### Follow a diagnostic session
 
-A clearly described problem outside the five specialized categories uses **General Troubleshooting**, even when no knowledge base entry applies. When the description is vague or several symptoms compete for attention, the assistant asks which problem to tackle and can leave the category unselected. The automatic category can change on any reply as the user supplies evidence. Click a quick start or **Use General Troubleshooting** to set a manual override. It stays selected until you change it or click **Use automatic category**. The sidebar shows a different automatic category when the assistant detects one while an override is active.
+A clearly described problem outside the five specialized categories uses **General Troubleshooting**, even when no knowledge base entry applies. When the description is vague or several symptoms compete for attention, the assistant asks which problem to tackle and can leave the category unselected. The automatic category can change on any reply as the user supplies evidence. Select a quick start on the homepage or open **Session details → Change category** in an active conversation to choose a category manually. The selection stays active until you change it or choose **Use automatic category**. **Session details** also shows the detected category when it differs from your selection.
 
 The five stages are **Problem identification**, **Gathering diagnostic information**, **Evaluating possible causes**, **Guided troubleshooting**, and **Resolution or escalation**. The stage reflects what the assistant is doing in its current reply, so it may skip ahead to a safe observation or return to diagnostic questions when new details come in.
 
-Open **Diagnostic notes** to review the original description, reported details, possible causes, and open questions. Live notes retain user-reported details after those messages leave the recent-chat window. The app checks quoted facts against the user's messages before saving them. Possible causes remain hypotheses, and unknown details are left blank. A malformed reply leaves the last valid notes and stage in place.
+Open **Diagnostic notes** in **Session details** to review the original description, reported details, possible causes, and open questions. Live notes retain user-reported details after those messages leave the recent-chat window. The app checks quoted facts against the user's messages before saving them. Possible causes remain hypotheses, and unknown details are left blank. A malformed reply leaves the last valid notes and stage in place. Expand **Troubleshooting activity** for step outcomes and **Measurements** for summaries of completed checks when available.
 
 ### Try and report a troubleshooting step
 
@@ -83,19 +91,21 @@ Troubleshooting actions are manual. When appropriate, the assistant starts with 
 
 ### Keep a local session history
 
-Expand **Saved sessions** and enable **Save session history locally** to save conversations and approved diagnostic results in SQLite. Saving starts off in each browser session. The Windows database lives at `%LOCALAPPDATA%\AI Personal Tech Support\sessions.sqlite3`, outside the project. Live and simulated preview conversations are labeled and stored separately.
+Expand **History & privacy** in the sidebar and enable **Save session history locally** to save conversations and approved diagnostic results in SQLite. Saving starts off in each browser session. The Windows database lives at `%LOCALAPPDATA%\AI Personal Tech Support\sessions.sqlite3`, outside the project. Live and simulated preview conversations are labeled and stored separately.
 
-The database is unencrypted and can contain personal information from the conversation. Turning saving off stops automatic saves and keeps previously saved records. To remove records, use **Delete selected session**, or confirm **Confirm deleting all saved sessions** and choose **Clear saved history**. Deleting an open record leaves the current conversation in memory. Start a new troubleshooting session to save a new record.
+The database is unencrypted and can contain personal information from the conversation. Turning saving off stops automatic saves and keeps previously saved records. To clear all records, select **Confirm deleting all saved sessions** in **History & privacy**, then choose **Clear saved history**.
 
-Select a session and choose **Resume saved session** to restore chat, notes, citations, steps, outcomes, and diagnostic cards. Earlier readings retain their UTC timestamps and are labeled historical. Resuming makes no OpenAI request and restores no pending diagnostic approvals. A saved live session needs a configured key to send new messages. You can also rename a saved session without using OpenAI.
+Choose a conversation in **Saved sessions** and select **Resume saved session** to restore chat, notes, citations, steps, outcomes, and diagnostic cards. Earlier readings retain their UTC timestamps and appear as **Historical diagnostic**, separate from readings collected in the current session. Resuming makes no OpenAI request and restores no pending diagnostic approvals. A saved live session needs a configured key to send new messages.
+
+The selector shortens long titles at word boundaries and marks the selected session **Open in this workspace** when it is already active. Open **Manage selected session** to see the longer title and update date, rename the session, or delete the record. Select **Confirm deleting this session** to enable **Delete selected session**. Deleting an open record leaves the current conversation in memory. Start a new troubleshooting session to save a new record.
 
 If saved history becomes unreadable, you can continue troubleshooting with saving turned off. To start with an empty history, stop the app, move the history database and any matching SQLite sidecar files to a private backup folder, and start the app again. Enabling saving creates a new database on the next eligible session. The backup can still contain private data.
 
 ### Confirm an outcome or download a report
 
-The session distinguishes troubleshooting in progress, a user-confirmed resolution, an unresolved problem, and a recommendation for professional assistance. Use **Problem solved** on a guided step or **Mark problem resolved** in **Outcome and diagnostic report** to confirm success. You can mark a problem unresolved or reopen troubleshooting. Escalation guidance explains why professional assistance may be appropriate and what a technician could review. The user decides whether to contact anyone.
+The session distinguishes troubleshooting in progress, a user-confirmed resolution, an unresolved problem, and a recommendation for professional assistance. Use **Problem solved** on a guided step or **Mark problem resolved** in the conversation to confirm success. Use **Mark problem unresolved** or **Reopen troubleshooting** to update the outcome. A **Professional assistance recommended** warning in the conversation explains the reason and highlights advice already given. The user decides whether to contact anyone.
 
-**Download diagnostic report** creates a plain-text summary locally. It separates user reports, validated measurements, and possible causes, and includes cited source URLs and recorded outcomes. The app applies credential redaction to saved content and reports. Review the report for personal details before sharing it. Report generation is available in simulated preview and requires no additional OpenAI request.
+Choose **Download diagnostic report** in **Session details** to save a plain-text summary. The escalation warning also offers **Download report for technician**. Both controls generate the same local report, with sections for user reports, validated measurements, possible causes, troubleshooting outcomes, and cited source URLs. Escalation advice already provided in the session can appear in the report. The app applies credential redaction to saved content and reports. Review the report for personal details before sharing it. Report generation is available in simulated preview and requires no additional OpenAI request.
 
 ### Available diagnostics
 
@@ -121,7 +131,7 @@ The app displays the outcome before sending one interpretation request paired wi
 
 [knowledge_base.py](knowledge_base.py) validates the file and builds an in-memory index on the first live search. It represents titles and symptoms as sparse TF-IDF vectors and ranks them by cosine similarity. The latest evidence drives retrieval. The original problem and retained symptoms help with short follow-ups, and findings that argue against an earlier explanation can suppress weak matches. Generic overlaps such as “update” and “install” alone are insufficient. A manual selection can give a relevant entry a small ranking preference. Previous automatic categories do not affect ranking. The retriever returns up to three entries and can return none for weak or competing matches.
 
-Reference summaries are passed as data, separate from the assistant's instructions. The model can return IDs for entries it used. The app accepts only IDs from that turn's retrieval results and uses the bundled title, publisher, and URL to render numbered links beneath the reply. It keeps links with their original reply. **Retrieved references** in the sidebar lists entries supplied for the latest request. **Sources cited for this reply** lists entries the model cited and the app could validate. When no source is cited, the reply is labeled **General AI guidance**. ID validation verifies which material was available for the turn. It cannot independently verify that the source supports every recommendation.
+Reference summaries are passed as data, separate from the assistant's instructions. The model can return IDs for entries it used. The app accepts only IDs from that turn's retrieval results and uses the bundled title, publisher, and URL to render numbered links beneath the reply. It keeps links with their original reply. **Retrieved references** in **Session details** lists entries supplied for the latest request. **Sources cited for this reply** lists entries the model cited and the app could validate. When no source is cited, the reply is labeled **General AI guidance**. ID validation verifies which material was available for the turn. It cannot independently verify that the source supports every recommendation.
 
 On another Windows computer, follow the existing clone and dependency installation instructions above. The corpus ships with the project, and the index builds automatically. To validate and build it without an API key, run the following from the project root.
 
@@ -129,7 +139,7 @@ On another Windows computer, follow the existing clone and dependency installati
 .\.venv\Scripts\python.exe -m knowledge_base
 ```
 
-The command should report `Indexed 25 troubleshooting entries.` Restart Streamlit after changing the bundled data. The local index requires no database service, model download, or paid embedding calls. If the data file is missing or invalid, the sidebar reports that the knowledge base is unavailable and live chat can continue with general guidance.
+The command should report `Indexed 25 troubleshooting entries.` Restart Streamlit after changing the bundled data. The local index requires no database service, model download, or paid embedding calls. If the data file is missing or invalid, **Retrieved references** reports that the knowledge base is unavailable and live chat can continue with general guidance.
 
 ## Verify the app
 
@@ -143,24 +153,26 @@ Try these scenarios in the browser.
 
 | Action | Expected outcome |
 | --- | --- |
-| Open the app. | The dark interface shows five quick starts and a chat input. The sidebar says **Ready to start**. |
-| Turn on **Simulated preview**, select **Internet & Wi-Fi**, and send `My Wi-Fi disconnects during video calls.` | The sidebar shows the category and **In progress**. The user message and a **Simulated response · Placeholder** appear without using the API. |
+| Open the app. | The homepage shows the reply mode, a problem input, and five **Quick starts**. The sidebar offers session navigation and settings. |
+| Turn on **Simulated preview**, select **Internet & Wi-Fi**, and send `My Wi-Fi disconnects during video calls.` | The workspace shows a titled conversation and **Session details** with the category and status. Your message and a **Simulated response · Placeholder** appear without using the API. |
 | In live mode, send `My PC is acting up.` | A loading indicator appears while the app waits for OpenAI. The live reply asks what is happening, the category remains unselected, and the stage is **Problem identification**. |
-| Follow up with `My Windows 11 laptop drops Wi-Fi during calls. My phone stays connected.` | The sidebar detects **Internet & Wi-Fi** and lists matching reference titles. **Diagnostic notes** can show Windows 11 and the reported symptoms. |
-| Click **Storage**, then **Use automatic category**. | The sidebar shows the manual selection, then returns to the detected category. The conversation stays visible and the buttons make no API requests. |
+| Follow up with `My Windows 11 laptop drops Wi-Fi during calls. My phone stays connected.` | **Session details** shows **Internet & Wi-Fi**. **Retrieved references** can show matching entries, and **Diagnostic notes** can show Windows 11 and the reported symptoms. |
+| Open **Change category** in **Session details** and choose **Storage**. Open it again and choose **Use automatic category**. | **Session details** shows the manual selection, then returns to the detected category. The conversation stays visible and the controls make no API requests. |
 | In a fresh live session, send `Windows Update fails with error 0x80070002 and will not install.` Follow with `I have 250 GB of free storage available and have restarted several times.` | The assistant should classify the issue as **General Troubleshooting** once the issue is clear. No low-storage references should be shown. The assistant should use the free-space and restart reports to choose a different line of inquiry. |
 | In a fresh live session, send `My Bluetooth headphones say connected but I hear no sound. Give me one safe check and use a supplied reference if it supports the check.` | Look for one step and a numbered link displaying the original article title and publisher when the assistant cites the retrieved source. Any source link should stay with that reply after the next turn. |
-| Try each of the three step feedback buttons in separate live sessions. Add a short observation with one of them. | The outcome and optional note appear in **Diagnostic notes**. **Problem solved** moves to **Resolution or escalation**. The other outcomes can produce a new step, question, or escalation. Each outcome starts a follow-up and retires that step's controls. |
+| Try each of the three step feedback buttons in separate live sessions. Add a short observation with one of them. | The outcome and optional note appear in **Troubleshooting activity**. **Problem solved** moves to **Resolution or escalation** and shows a confirmation in the conversation. The other outcomes can produce a new step, question, or escalation. Each outcome starts a follow-up and retires that step's controls. |
 | In a fresh live session, send `Can you check the available space on my Windows system drive?` Wait for the permission card, then choose **Allow diagnostic**. | The card appears before any collection. After approval, the chat shows measured drive statistics, a usage bar, and a separate AI interpretation. Compare the reading with Windows Storage settings for the same drive. |
 | Repeat the disk-space request in a fresh session and choose **Decline**. | The card shows the declined status without measurements, and the assistant can continue with a question or a manual check. |
 | Open a new permission request, then switch to **Simulated preview** or click **New troubleshooting session**. | Preview cancels the pending request. A new session also clears earlier measurements. Neither action runs a diagnostic. |
 | Try sending a message made of only spaces. | The conversation stays unchanged. If the browser submits the message, the app asks for a description. |
-| Click **New troubleshooting session**. | The conversation, category, notes, retrieval status, source links, and steps clear. The stage returns to **Problem identification** and the status to **Ready to start**. |
-| In simulated preview, send a message and enable local saving. Stop Streamlit with **Ctrl+C**, run the launch command again, and open the app in a new browser session. Choose **Resume saved session**. | The saved preview conversation opens with no OpenAI request. Saving starts off in the new browser session. Rename it or delete it using **Saved sessions**. |
-| In a saved live session with a measured result, choose **Resume saved session**. | The card retains its collection time and is labeled historical. A new diagnostic requires a new consent request. |
-| After a troubleshooting step, mark the problem resolved or unresolved, then download the report. | The text file shows the chosen status, recorded outcomes, measurement timestamps, and cited documentation. The download requires no extra AI call. |
+| Click **New troubleshooting session**. | The homepage returns. The active chat, category, notes, sources, measurements, and steps clear. |
+| In simulated preview, send a message and enable local saving in **History & privacy**. Stop Streamlit with **Ctrl+C**, run the launch command again, and open the app in a new browser session. Choose **Resume saved session**. | The saved preview conversation opens with no OpenAI request. Saving starts off in the new browser session. Expand **Manage selected session** to rename it or confirm deletion. |
+| In a saved live session with a measured result, choose **Resume saved session**. | The conversation card retains its collection time and shows **Historical diagnostic**. **Measurements** in **Session details** also marks it as historical. A new diagnostic requires a new consent request. |
+| After a troubleshooting step, mark the problem resolved or unresolved, then choose **Download diagnostic report** in **Session details**. | The text file shows the chosen status, recorded outcomes, measurement timestamps, and cited documentation. The download requires no extra AI call. |
+| In a session that recommends professional assistance, choose **Download report for technician** in the warning card. | The conversation shows the reason for escalation and any relevant advice already recorded there. The text file includes the escalation guidance. |
+| Open an active conversation at approximately 1920 × 1080 and 1366 × 768, then narrow the window further. | The conversation has more space than **Session details** in the side-by-side layout. The panel moves below the conversation at narrower widths, and the chat input remains accessible. |
 
-Try each of these in a fresh live session and look for the expected title under **Knowledge retrieval**.
+Try each of these in a fresh live session and look for the expected title under **Session details → Retrieved references**.
 
 | Category | Test message | Expected top title |
 | --- | --- | --- |
@@ -170,7 +182,7 @@ Try each of these in a fresh live session and look for the expected title under 
 | Audio & Drivers | My Bluetooth headphones say connected but I hear no sound. | Bluetooth headset connects without sound |
 | Overheating & Gaming | My laptop overheats and shuts down unexpectedly while gaming. | Laptop gets hot and shuts down during use |
 
-For a no-match check, send `My PC is acting up.` in a fresh live session. The sidebar should say **No relevant entries found**, and the assistant can ask for more detail.
+For a no-match check, send `My PC is acting up.` in a fresh live session. **Retrieved references** should say **No relevant entries found**, and the assistant can ask for more detail.
 
 To review proactive selection, start a fresh live session for each prompt below. Decline or cancel any proposal when testing selection alone. These are expected model behaviors.
 

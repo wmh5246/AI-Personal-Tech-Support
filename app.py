@@ -1,6 +1,7 @@
 """Streamlit entry point for the local Windows troubleshooting interface."""
 
 from dataclasses import dataclass, field
+from html import escape
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 from uuid import uuid4
@@ -36,7 +37,7 @@ from diagnostic_registry import DIAGNOSTIC_TOOLS, DiagnosticRecord, DiagnosticRe
 from knowledge_base import KnowledgeDocument, RetrievalResult, resolve_citations, retrieve_references
 from api_configuration import credential_identity, get_session_ai_settings, mark_authentication, render_api_configuration
 from privacy import redact_secrets
-from session_report import build_session_report
+from session_report import build_session_report, get_escalation_advice
 from session_store import SessionStore, SessionStoreError, capture_session, title_from_problem
 from troubleshooting import CATEGORY_LABELS, QUICK_STARTS, detect_preview_category, placeholder_reply
 
@@ -55,6 +56,7 @@ class ChatMessage(TypedDict):
     diagnostic_tool: NotRequired[str]
     diagnostic_result: NotRequired[DiagnosticResult]
     historical: NotRequired[bool]
+    escalation: NotRequired[bool]
 
 
 @dataclass
@@ -270,6 +272,8 @@ def rename_saved_session(store: SessionStore, session_id: str, title_key: str) -
 
 
 def delete_saved_session(store: SessionStore, session_id: str) -> None:
+    if not st.session_state.get(f"confirm-delete-session-{session_id}"):
+        return
     try:
         store.delete(session_id)
     except SessionStoreError:
@@ -294,57 +298,75 @@ def clear_saved_sessions(store: SessionStore) -> None:
 
 
 def render_session_history(store: SessionStore, secrets: tuple[str, ...]) -> None:
-    with st.expander("Saved sessions"):
-        st.toggle("Save session history locally", key="history_enabled")
-        st.caption(
-            "Saved chat and approved measurements may contain personal information. The local database is unencrypted. "
-            "Turning saving off keeps existing records until you delete them."
-        )
+    with st.container(key="saved-sessions"):
+        st.markdown("**Saved sessions**")
         if st.session_state.history_error:
             st.warning(st.session_state.history_error)
         try:
             sessions = {item.session_id: item for item in store.list()}
         except SessionStoreError:
             st.warning("Saved sessions are unavailable. You can still troubleshoot in this session.")
-            return
-        if st.session_state.session_ids[current_mode()] in st.session_state.suppressed_saves:
-            st.caption("This conversation stays in memory. Start a new session to save a new record.")
-        if not sessions:
+            sessions = None
+        current_id = st.session_state.session_ids[current_mode()]
+        if current_id in st.session_state.suppressed_saves:
+            st.caption("This conversation stays open. Start a new session to save a new record.")
+        if sessions == {}:
             st.caption("No saved sessions yet.")
-            return
+        if sessions:
+            option_labels = {}
+            label_counts = {}
+            for session_id, item in sessions.items():
+                title = title_from_problem(item.title, secrets, max_length=27)
+                mode = "Preview" if item.mode == "preview" else "Live"
+                label = f"{title} · {mode}"
+                count = label_counts.get(label, 0) + 1
+                label_counts[label] = count
+                option_labels[session_id] = label if count == 1 else f"{label} ({count})"
 
-        def display_label(session_id: str) -> str:
-            item = sessions[session_id]
-            mode = "Simulated preview" if item.mode == "preview" else "Live"
-            return f"{title_from_problem(item.title, secrets)} · {mode} · {item.updated_at[:10]}"
+            options = list(sessions)
+            previous_selection = st.session_state.get("selected_history_session")
+            selected_index = options.index(previous_selection) if previous_selection in sessions else 0
+            # Keep the record selected by ID while Streamlit refreshes changed labels.
+            selected = st.selectbox(
+                "Previous sessions", options, index=selected_index, format_func=option_labels.__getitem__,
+                label_visibility="collapsed",
+            )
+            st.session_state.selected_history_session = selected
+            if selected == current_id:
+                st.caption("Open in this workspace")
+            st.button(
+                "Resume saved session", key="resume-saved-session", width="stretch",
+                on_click=resume_saved_session, args=(store, selected),
+            )
+            with st.expander("Manage selected session", icon=":material/edit_note:"):
+                st.text(title_from_problem(sessions[selected].title, secrets))
+                st.caption(f"Updated {sessions[selected].updated_at[:10]}")
+                title_key = f"saved-title-{selected}"
+                with st.form("rename-saved-session", border=False, clear_on_submit=True):
+                    st.text_input("New session title", key=title_key, max_chars=80)
+                    st.form_submit_button("Rename session", on_click=rename_saved_session, args=(store, selected, title_key))
+                confirmed = st.checkbox("Confirm deleting this session", key=f"confirm-delete-session-{selected}")
+                st.button(
+                    "Delete selected session", key="delete-saved-session", disabled=not confirmed,
+                    on_click=delete_saved_session, args=(store, selected),
+                )
 
-        options = list(sessions)
-        previous_selection = st.session_state.get("selected_history_session")
-        selected_index = options.index(previous_selection) if previous_selection in sessions else 0
-        # Let Streamlit refresh the widget when a displayed label changes after renaming.
-        selected = st.selectbox("Previous sessions", options, index=selected_index, format_func=display_label)
-        st.session_state.selected_history_session = selected
-        st.button(
-            "Resume saved session", key="resume-saved-session",
-            on_click=resume_saved_session, args=(store, selected),
-        )
-        title_key = f"saved-title-{selected}"
-        with st.form("rename-saved-session"):
-            st.text_input("New session title", key=title_key, max_chars=80)
-            st.form_submit_button("Rename session", on_click=rename_saved_session, args=(store, selected, title_key))
-        st.button(
-            "Delete selected session", key="delete-saved-session",
-            on_click=delete_saved_session, args=(store, selected),
+
+def render_history_settings(store: SessionStore) -> None:
+    with st.expander("History & privacy", icon=":material/shield:"):
+        st.toggle("Save session history locally", key="history_enabled")
+        st.caption(
+            "Saved chat and approved measurements may contain personal information. The local database is unencrypted. "
+            "Turning saving off keeps existing records until you delete them."
         )
         confirmed = st.checkbox("Confirm deleting all saved sessions", key="confirm-clear-history")
         st.button("Clear saved history", key="clear-saved-history", disabled=not confirmed, on_click=clear_saved_sessions, args=(store,))
 
 
-def render_sidebar(settings: AISettings):
+def render_sidebar():
     with st.sidebar:
-        st.header("Your session", anchor=False)
-        # Reserve the sidebar space so it can reflect the reply from this same run.
-        details = st.container(key="session-details", border=True)
+        with st.container(key="sidebar-brand"):
+            st.markdown(":material/support_agent: **AI Personal Tech Support**")
         st.button(
             "New troubleshooting session",
             key="new-session",
@@ -352,63 +374,74 @@ def render_sidebar(settings: AISettings):
             width="stretch",
             on_click=reset_session,
         )
-        st.caption("Starting a new session clears the conversation, diagnostic notes, sources, steps, and measurements.")
-
-        st.divider()
-        st.toggle("Simulated preview", key="preview_mode", on_change=change_preview_mode)
-        api_configuration = st.container()
         history = st.container()
-    return details, api_configuration, history
+        st.divider()
+        st.toggle(
+            "Simulated preview", key="preview_mode", on_change=change_preview_mode,
+            help="Use scripted replies on this computer. Turn off to use Live AI with a configured key.",
+        )
+        api_configuration = st.container()
+        history_settings = st.container()
+    return history, api_configuration, history_settings
 
 
-def render_session_details(memory: DiagnosticMemory) -> None:
-    manual_category = st.session_state.category
-    detected_category = memory.detected_category
-    category = manual_category or detected_category
+def render_session_status(memory: DiagnosticMemory) -> None:
+    color = "blue"
     if st.session_state.pending_diagnostic is not None:
         status = "Waiting for diagnostic permission"
+        color = "orange"
     elif memory.outcome != SessionOutcome.IN_PROGRESS:
         status = memory.outcome.value
+        if memory.outcome == SessionOutcome.RESOLVED:
+            color = "green"
+        elif memory.outcome == SessionOutcome.ESCALATE:
+            color = "orange"
     elif memory.original_problem is not None:
         status = "In progress"
-    elif category is not None:
+    elif st.session_state.category is not None:
         status = "Waiting for details"
     else:
         status = "Ready to start"
+    st.markdown(f":{color}-badge[{status}]")
 
+
+def render_session_details(memory: DiagnosticMemory, report: str | None) -> None:
+    manual_category = st.session_state.category
+    detected_category = memory.detected_category
+    category = manual_category or detected_category
+    st.subheader("Session details", anchor=False)
+    render_session_status(memory)
     st.caption("Troubleshooting category")
     st.markdown(CATEGORY_LABELS[category] if category else "None selected")
     if manual_category:
         st.caption("Manual selection")
         if detected_category and detected_category != manual_category:
             st.caption(f"Auto-detected: {CATEGORY_LABELS[detected_category]}")
-        st.button("Use automatic category", key="auto-category", on_click=select_category, args=(None,))
     elif detected_category:
-        st.caption("Auto-detected. Use a quick start to correct it.")
-    elif memory.original_problem is not None:
-        st.caption("The category is still unclear. Describe the symptom or choose a quick start.")
-    if category != "general" and memory.original_problem is not None:
-        st.button(
-            "Use General Troubleshooting",
-            key="general-category",
-            type="tertiary",
-            on_click=select_category,
-            args=("general",),
-        )
+        st.caption("Auto-detected")
+    with st.popover("Change category", icon=":material/tune:", width="stretch"):
+        for option, topic in QUICK_STARTS.items():
+            st.button(
+                topic["label"], key=f"category-{option}", icon=f":material/{topic['icon']}:", width="stretch",
+                type="primary" if manual_category == option else "secondary", on_click=select_category, args=(option,),
+            )
+        if category != "general" or manual_category is None:
+            st.button("Use General Troubleshooting", key="general-category", width="stretch", on_click=select_category, args=("general",))
+        if manual_category:
+            st.button("Use automatic category", key="auto-category", width="stretch", on_click=select_category, args=(None,))
 
-    st.caption("Session status")
-    st.markdown(f":blue-badge[{status}]")
+    st.caption("Diagnostic stage")
     st.markdown(f"**{memory.stage.value}**")
     steps = list(Stage)
     stage_number = steps.index(memory.stage) + 1
     st.progress(stage_number / len(steps), text=f"Stage {stage_number} of {len(steps)}")
 
-    render_step_status()
-    render_knowledge_status()
-    with st.expander("Diagnostic notes"):
-        if memory.original_problem is None:
-            st.caption("No diagnostic details recorded yet.")
-            return
+    if report is not None:
+        with st.container(key="panel-report"):
+            render_report_download(report)
+    if memory.original_problem is None:
+        return
+    with st.expander("Diagnostic notes", icon=":material/assignment:"):
         st.caption("Original problem")
         st.text(memory.original_problem)
         notes = [(label, memory.facts.get(kind, [])) for kind, label in FACT_LABELS.items()]
@@ -420,16 +453,34 @@ def render_session_details(memory: DiagnosticMemory) -> None:
             if items:
                 st.caption(label)
                 st.text("\n".join(f"• {item}" for item in items))
+    with st.expander("Troubleshooting activity", icon=":material/checklist:"):
+        render_step_status()
         if memory.step_history:
             st.caption("Guided step outcomes")
             for feedback in memory.step_history:
                 st.text(f"{feedback.title} · {feedback.outcome.value}")
                 if feedback.details:
                     st.text(feedback.details)
-        if memory.diagnostic_results:
-            latest = memory.diagnostic_results[-1]
-            st.caption("Latest historical measurement" if latest.historical else "Latest local measurement")
-            st.text(f"{DIAGNOSTIC_TOOLS[latest.tool_name].title} · {latest.result.collected_at}")
+        elif not st.session_state.active_step:
+            st.caption("No guided step outcomes recorded.")
+    if memory.diagnostic_results:
+        summary_keys = {"available_bytes", "cpu_percent", "memory_percent", "windows_version", "total_ram_bytes",
+                        "active_adapters_detected", "external_connectivity"}
+        with st.expander(f"Measurements ({len(memory.diagnostic_results)})", icon=":material/monitor_heart:"):
+            for record in reversed(memory.diagnostic_results):
+                tool = DIAGNOSTIC_TOOLS[record.tool_name]
+                st.text(tool.title)
+                origin = "Historical" if record.historical else "Collected in this session"
+                result_status = "Partial result" if record.result.status == "partial" else "Completed"
+                st.caption(f"{origin} · {result_status} · {record.result.collected_at}")
+                summary = [
+                    f"{field.label}: {format_diagnostic_value(record.result.measurements[field.key], field.unit)}"
+                    for field in tool.display_fields
+                    if field.key in summary_keys and record.result.measurements.get(field.key) is not None
+                ]
+                if summary:
+                    st.text("\n".join(summary))
+    render_knowledge_status()
 
 
 def set_session_outcome(outcome: SessionOutcome) -> None:
@@ -445,19 +496,37 @@ def set_session_outcome(outcome: SessionOutcome) -> None:
         memory.mark_unresolved()
 
 
-def render_outcome_and_report(memory: DiagnosticMemory, secrets: tuple[str, ...]) -> None:
-    if memory.original_problem is None:
-        return
-    mode = current_mode()
-    with st.expander("Outcome and diagnostic report"):
-        if memory.outcome == SessionOutcome.ESCALATE:
-            st.markdown("**Professional assistance recommended**")
+def render_report_download(report: str, *, escalation: bool = False) -> None:
+    st.caption("Review the report for personal details before sharing it.")
+    st.download_button(
+        "Download report for technician" if escalation else "Download diagnostic report",
+        key="download-escalation-report" if escalation else "download-diagnostic-report", data=report,
+        file_name="diagnostic-report-session.txt", mime="text/plain; charset=utf-8", on_click="ignore",
+        icon=":material/download:", width="stretch",
+    )
+
+
+def render_outcome(memory: DiagnosticMemory, report: str) -> None:
+    if memory.outcome == SessionOutcome.ESCALATE:
+        with st.container(key="escalation-card", border=True):
+            st.warning("Professional assistance recommended", icon=":material/warning:")
             if memory.escalation_reason:
                 st.text(memory.escalation_reason)
+            advice = get_escalation_advice(st.session_state.messages, current_mode())
+            if advice:
+                st.caption("Advice given in this conversation")
+                for recommendation in advice:
+                    st.text(recommendation)
             st.caption("A technician can use the reported symptoms, measured results and steps already tried.")
-        elif memory.resolution_note:
+            render_report_download(report, escalation=True)
+    elif memory.outcome == SessionOutcome.RESOLVED:
+        st.success("Problem resolved · Confirmed by you", icon=":material/check_circle:")
+        if memory.resolution_note:
             st.text(memory.resolution_note)
+    elif memory.outcome == SessionOutcome.UNRESOLVED:
+        st.info("Problem unresolved", icon=":material/info:")
 
+    with st.container(key="outcome-actions", horizontal=True, gap="small"):
         if memory.outcome != SessionOutcome.RESOLVED:
             st.button("Mark problem resolved", key="confirm-resolved", on_click=set_session_outcome, args=(SessionOutcome.RESOLVED,))
         if memory.outcome == SessionOutcome.IN_PROGRESS:
@@ -465,23 +534,13 @@ def render_outcome_and_report(memory: DiagnosticMemory, secrets: tuple[str, ...]
         else:
             st.button("Reopen troubleshooting", key="reopen-troubleshooting", on_click=set_session_outcome, args=(SessionOutcome.IN_PROGRESS,))
 
-        report = build_session_report(
-            session_title(mode, memory, secrets), mode, st.session_state.category or memory.detected_category,
-            memory, st.session_state.messages, secrets=secrets,
-        )
-        st.caption("Review the report for personal details before sharing it.")
-        st.download_button(
-            "Download diagnostic report", key="download-diagnostic-report", data=report,
-            file_name="diagnostic-report-session.txt", mime="text/plain; charset=utf-8", on_click="ignore",
-        )
-
 
 def render_step_status() -> None:
     if st.session_state.preview_mode:
         return
     for message in reversed(st.session_state.messages):
         step = message.get("step")
-        if step is not None:
+        if message.get("mode") == "live" and step is not None:
             st.caption("Current step" if st.session_state.active_step is not None else "Latest step")
             st.text(step.title)
             feedback = message.get("feedback")
@@ -490,18 +549,26 @@ def render_step_status() -> None:
 
 
 def render_knowledge_status() -> None:
-    st.caption("Knowledge retrieval")
     result: RetrievalResult | None = st.session_state.last_retrieval
-    if st.session_state.preview_mode:
-        st.caption("Not performed in simulated preview.")
-    elif result is None:
-        st.caption("Not performed yet.")
-    elif not result.available:
-        st.caption("Local knowledge base unavailable. Live chat can continue with general guidance.")
-    elif not result.documents:
-        st.caption("Search completed. No relevant entries found.")
-    else:
-        with st.expander(f"Retrieved references ({len(result.documents)})"):
+    label = f"Retrieved references ({len(result.documents)})" if result and result.documents else "Retrieved references"
+    with st.expander(label, icon=":material/book_2:"):
+        if st.session_state.preview_mode:
+            st.caption("Not performed in simulated preview.")
+        elif result is None:
+            cited = {
+                document.id: document for message in st.session_state.messages if message.get("mode") == "live"
+                for document in message.get("citations", ())
+            }
+            if cited:
+                st.caption("Sources cited in this saved conversation")
+                st.text("\n".join(f"• {document.source_title}" for document in cited.values()))
+            else:
+                st.caption("Not performed yet.")
+        elif not result.available:
+            st.caption("Local knowledge base unavailable. Live chat can continue with general guidance.")
+        elif not result.documents:
+            st.caption("Search completed. No relevant entries found.")
+        else:
             st.text("\n".join(f"• {document.title}" for document in result.documents))
             st.caption("Sources cited for a recommendation appear under its reply in the conversation.")
 
@@ -541,56 +608,89 @@ def render_message(message: ChatMessage) -> None:
         if is_assistant and message["mode"] == "live":
             citations = message.get("citations", ())
             if citations:
-                st.caption("Sources cited for this reply")
-                for number, document in enumerate(citations, start=1):
-                    st.link_button(f"[{number}] {document.source_title} · {document.source_organization}", document.source_url)
+                with st.container(gap="xsmall"):
+                    st.caption("Sources cited for this reply")
+                    for number, document in enumerate(citations, start=1):
+                        st.link_button(
+                            f"[{number}] {document.source_title} · {document.source_organization}",
+                            document.source_url, icon=":material/open_in_new:",
+                        )
             else:
                 st.caption("General AI guidance · No knowledge base sources cited for this reply.")
 
 
 def render_diagnostic_result(tool: DiagnosticTool, result: DiagnosticResult, historical: bool = False) -> None:
     if historical:
-        st.caption("Historical diagnostic · From a saved session")
+        st.caption(":material/history: Historical diagnostic · From a saved session")
     if result.status == "error":
         st.warning(f"Diagnostic could not complete. {result.error}")
         st.caption(f"Attempted {result.collected_at}")
         return
 
     status = "Completed" if result.status == "success" else "Partial result"
-    description = "Recorded measurement" if historical else "Measured on this computer"
-    st.caption(f"{status} · {description}")
-    st.caption(f"Collected {result.collected_at}")
+    st.caption(f"{status} · Collected {result.collected_at}")
     if result.error:
-        st.caption(result.error)
+        st.warning(result.error)
 
-    metrics = [field for field in tool.display_fields if field.unit == "gib"]
-    if metrics:
-        for column, metric in zip(st.columns(len(metrics), gap="small"), metrics, strict=True):
-            column.metric(metric.label, format_diagnostic_value(result.measurements.get(metric.key), metric.unit))
+    fields = {field.key: field for field in tool.display_fields}
+    groups = {
+        "check_disk_space": (
+            (None, ("drive",)),
+            (None, ("available_bytes", "used_bytes", "total_bytes", "used_percent")),
+        ),
+        "get_system_info": (
+            ("Windows", ("windows_version", "windows_build", "architecture")),
+            ("Hardware", ("cpu_model", "logical_cpu_count", "gpu_models", "total_ram_bytes")),
+        ),
+        "check_system_resources": (
+            ("Processor", ("cpu_percent", "sampling_seconds")),
+            ("Physical memory", ("available_memory_bytes", "used_memory_bytes", "total_memory_bytes", "memory_percent")),
+        ),
+        "check_network_status": ((None, ("active_adapters_detected", "external_connectivity", "adapters")),),
+    }
+    for heading, keys in groups.get(tool.name, ((None, tuple(fields)),)):
+        with st.container(gap="xsmall"):
+            if heading:
+                st.markdown(f"**{heading}**")
+            metrics = [fields[key] for key in keys if fields[key].unit == "gib"]
+            if metrics:
+                with st.container(horizontal=True, gap="small"):
+                    for metric in metrics:
+                        st.metric(metric.label, format_diagnostic_value(result.measurements.get(metric.key), metric.unit), width=148)
 
-    for field in tool.display_fields:
-        value = result.measurements.get(field.key)
-        if field.unit == "gib":
-            continue
-        if field.unit == "percent" and value is not None:
-            st.progress(value / 100, text=f"{field.label} · {format_diagnostic_value(value, field.unit)}")
-        elif field.unit == "adapters" and value:
-            st.caption(field.label)
-            for adapter in value:
-                speed = adapter["link_speed_mbps"]
-                speed_text = f"{speed:,} Mbps" if speed is not None else "Link speed unavailable"
-                st.text(f'{adapter["adapter_type"]} · {adapter["operational_status"].capitalize()} · {speed_text}')
-        elif field.unit == "adapters":
-            st.text(f"{field.label} · No adapter details reported")
-        else:
-            st.text(f"{field.label} · {format_diagnostic_value(value, field.unit)}")
+            for key in keys:
+                field = fields[key]
+                value = result.measurements.get(key)
+                if field.unit == "gib":
+                    continue
+                if field.unit == "percent" and value is not None:
+                    st.progress(value / 100, text=f"{field.label} · {format_diagnostic_value(value, field.unit)}")
+                elif field.unit == "adapters":
+                    st.caption(f"{field.label} · Type, status, and link speed")
+                    if not value:
+                        st.text("No adapter details reported")
+                    for adapter in value or ():
+                        speed = adapter["link_speed_mbps"]
+                        speed_text = f"{speed:,} Mbps" if speed is not None else "Link speed unavailable"
+                        st.text(f'{adapter["adapter_type"]} · {adapter["operational_status"].capitalize()} · {speed_text}')
+                else:
+                    st.text(f"{field.label} · {format_diagnostic_value(value, field.unit)}")
+
+    limits = {
+        "check_disk_space": "This check covers the Windows system drive only.",
+        "get_system_info": "These specifications describe the device. This check does not measure current system load.",
+        "check_system_resources": "CPU and memory figures are a short snapshot and can miss intermittent load.",
+        "check_network_status": "An active adapter alone cannot confirm internet access.",
+    }
+    if tool.name in limits:
+        st.caption(limits[tool.name])
 
 
 def render_diagnostic_card(message: ChatMessage) -> None:
     status = message["diagnostic_status"]
     tool = DIAGNOSTIC_TOOLS.get(message.get("diagnostic_tool", ""))
-    with st.chat_message("assistant", avatar=":material/monitor_heart:"):
-        with st.container(border=True):
+    with st.chat_message("diagnostic", avatar=":material/monitor_heart:"):
+        with st.container(border=True, gap="xsmall"):
             if tool is None:
                 st.caption("Diagnostic unavailable")
                 return
@@ -609,12 +709,10 @@ def render_diagnostic_permission(tool: DiagnosticTool) -> None:
     consent = st.session_state.pending_diagnostic
     if consent is None or consent.request.tool_name != tool.name:
         return
-    st.caption("Requested by AI · Awaiting permission")
+    st.caption(":material/lock: Requested by AI · Awaiting permission")
     st.markdown(tool.purpose)
-    st.markdown(
-        f"**Collected by this read-only check**\n\n{tool.collected_information} "
-        "The result includes its status and collection time."
-    )
+    st.markdown("**What this read-only check collects**")
+    st.markdown(f"{tool.collected_information} The result includes its status and collection time.")
     st.markdown(tool.privacy)
     st.markdown(
         "Approval applies to this check only. The app sends the result to **OpenAI** for interpretation "
@@ -624,27 +722,28 @@ def render_diagnostic_permission(tool: DiagnosticTool) -> None:
     allow.button(
         "Allow diagnostic",
         key=f"allow-diagnostic-{consent.consent_id}",
-        type="primary",
+        width="stretch",
         on_click=submit_diagnostic_decision,
         args=(consent.consent_id, True),
     )
     decline.button(
         "Decline",
         key=f"decline-diagnostic-{consent.consent_id}",
+        width="stretch",
         on_click=submit_diagnostic_decision,
         args=(consent.consent_id, False),
     )
 
 
 def render_step(step: GuidedStep, feedback: StepFeedback | None) -> None:
-    with st.container(border=True):
-        st.caption("Troubleshooting step")
+    with st.container(border=True, gap="xsmall"):
+        st.markdown("**:material/checklist: Troubleshooting step**")
         st.text(step.title)
         st.text(step.instructions)
-        st.caption("What to look for")
+        st.markdown("**What to look for**")
         st.text(step.expected)
         if step.safety:
-            st.caption("Before you start")
+            st.caption(":material/warning: Before you start")
             st.text(step.safety)
         if feedback is not None:
             st.caption(f"Reported outcome · {feedback.outcome.value}")
@@ -657,7 +756,7 @@ def render_feedback_controls() -> None:
     step = st.session_state.messages[index]["step"]
     # Submit the note and outcome together. Enter alone must not choose an outcome.
     with st.form(key=f"feedback-form-{index}", enter_to_submit=False):
-        st.caption("How did the current step go?")
+        st.markdown("**How did the current step go?**")
         st.text(step.title)
         st.text_input("Describe what happened (optional)", key=f"step-details-{index}", max_chars=MAX_PROBLEM_LENGTH)
         for column, outcome in zip(st.columns(3, gap="small"), StepOutcome, strict=True):
@@ -718,6 +817,12 @@ def record_live_reply(
     confirmed_solved = feedback is not None and feedback.outcome == StepOutcome.SOLVED
     if confirmed_solved:
         memory.confirm_resolution(memory.resolution_note or "The user marked the problem solved.")
+    if (
+        memory.outcome == SessionOutcome.ESCALATE
+        and update.session_outcome == SessionOutcome.ESCALATE
+        and (update.escalation_reason or "").strip()
+    ):
+        message["escalation"] = True
     if memory.stage == Stage.RESOLVE or (
         st.session_state.category is None and memory.detected_category != previous_category
     ):
@@ -840,25 +945,26 @@ def reply_to_pending_message(settings: AISettings) -> None:
             record_live_reply(update, retrieval.documents, user_reports, feedback)
 
 
-def render_conversation(settings: AISettings) -> None:
-    preview_mode = st.session_state.preview_mode
-    live_key_missing = not preview_mode and not settings.api_key
-    with st.container(key="conversation", border=True):
-        st.subheader("Troubleshooting conversation", anchor=False)
-        if preview_mode:
-            st.caption("Simulated preview · Scripted replies stay on this computer.")
-        else:
+def render_reply_mode() -> None:
+    if st.session_state.preview_mode:
+        st.caption("Simulated preview · Scripted replies stay on this computer.")
+    else:
+        st.caption("Live AI · Messages and approved readings are sent to OpenAI.")
+        with st.popover("What is shared with OpenAI?", type="tertiary", icon=":material/info:"):
             st.caption(
-                "Live AI · Searching the knowledge base runs on this computer. Sending a message shares your recent live "
+                "Searching the knowledge base runs on this computer. Sending a message shares your recent live "
                 "conversation, diagnostic notes, step feedback, selected category, and any retrieved reference summaries with OpenAI. "
                 "If you approve a local diagnostic, its result is also shared with OpenAI and may be used in later live replies "
                 "in this session. Leave out passwords and other sensitive details."
             )
+
+
+def render_conversation(settings: AISettings) -> None:
+    preview_mode = st.session_state.preview_mode
+    live_key_missing = not preview_mode and not settings.api_key
+    with st.container(key="conversation"):
         if live_key_missing:
             st.warning(f"{MISSING_KEY} Open API configuration or turn on Simulated preview.")
-        if not st.session_state.messages:
-            st.markdown("**Tell us what’s happening.**")
-            st.caption("For example, “My Wi-Fi disconnects during video calls.”")
 
         follow_up = collect_pending_diagnostic(settings)
         for message in st.session_state.messages:
@@ -874,7 +980,9 @@ def render_conversation(settings: AISettings) -> None:
         if not preview_mode and st.session_state.reply_error:
             st.error(st.session_state.reply_error)
 
-    # A main-page chat input stays visible at the bottom as the conversation grows.
+
+def render_chat_input(settings: AISettings) -> None:
+    live_key_missing = not st.session_state.preview_mode and not settings.api_key
     st.chat_input(
         "Describe your Windows PC problem",
         key="problem_input",
@@ -882,6 +990,50 @@ def render_conversation(settings: AISettings) -> None:
         disabled=live_key_missing or st.session_state.pending_diagnostic is not None,
         on_submit=submit_problem,
     )
+
+
+def render_home(settings: AISettings) -> None:
+    with st.container(key="welcome-screen"):
+        with st.container(key="support-intro"):
+            st.markdown(":material/desktop_windows: Windows PC troubleshooting")
+            st.title("AI Personal Tech Support", anchor=False)
+            st.markdown("Describe a Windows problem for guided troubleshooting, trusted references, and optional read-only diagnostics.")
+            render_reply_mode()
+        if category := st.session_state.category:
+            st.markdown(f"**{CATEGORY_LABELS[category]}**")
+            render_session_status(current_memory())
+        render_conversation(settings)
+        render_chat_input(settings)
+        render_quick_starts()
+
+
+def render_workspace(settings: AISettings, secrets: tuple[str, ...]) -> None:
+    with st.container(key="workspace"):
+        conversation, details = st.columns([2.45, 1], gap="medium")
+        with conversation:
+            heading = st.container(key="session-heading")
+            with heading:
+                mode = current_mode()
+                title = title_from_problem(session_title(mode, current_memory(), secrets), secrets, max_length=72)
+                st.html(f"<h1>{escape(title)}</h1>")
+                render_reply_mode()
+                status = st.container()
+
+            # Let the reply update the state before rendering the status and report.
+            render_conversation(settings)
+            memory = current_memory()
+            with status:
+                render_session_status(memory)
+            report = None
+            if memory.original_problem is not None:
+                report = build_session_report(
+                    session_title(mode, memory, secrets), mode, st.session_state.category or memory.detected_category,
+                    memory, st.session_state.messages, secrets=secrets,
+                )
+                render_outcome(memory, report)
+        with details:
+            with st.container(key="diagnostic-panel", border=True):
+                render_session_details(memory, report)
 
 
 def main() -> None:
@@ -912,21 +1064,20 @@ def main() -> None:
     st.session_state.setdefault("preview_mode", not settings.api_key)
     secrets = session_secrets(default_settings)
     store = SessionStore()
-    details, api_configuration, history = render_sidebar(settings)
-    with st.container(key="support-intro"):
-        st.markdown(":blue-badge[:material/desktop_windows: Windows PC support]")
-        st.title("AI Personal Tech Support", anchor=False)
-        st.markdown("Describe what’s happening with your PC, or pick a common issue to get started.")
-    render_quick_starts()
-    render_conversation(settings)
-    with details:
-        render_session_details(current_memory())
-        render_outcome_and_report(current_memory(), secrets)
+    history, api_configuration, history_settings = render_sidebar()
+    if st.session_state.messages:
+        render_workspace(settings, secrets)
+        # Keep the native pinned composer available through long transcripts.
+        render_chat_input(settings)
+    else:
+        render_home(settings)
     with api_configuration:
         render_api_configuration(default_settings, settings, change_api_configuration)
     persist_current_session(store, secrets)
     with history:
         render_session_history(store, secrets)
+    with history_settings:
+        render_history_settings(store)
 
 
 if __name__ == "__main__":
