@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from diagnostic_tools import DiskSpaceResult
+from diagnostic_registry import DiagnosticRecord
 
 
 SpecializedCategory = Literal["internet", "performance", "storage", "audio", "gaming"]
@@ -122,7 +122,8 @@ class DiagnosticMemory:
     possible_causes: list[str] = field(default_factory=list)
     unresolved_questions: list[str] = field(default_factory=list)
     step_history: list[StepFeedback] = field(default_factory=list)
-    disk_measurements: list[DiskSpaceResult] = field(default_factory=list)
+    diagnostic_results: list[DiagnosticRecord] = field(default_factory=list)
+    declined_diagnostics: list[str] = field(default_factory=list)
 
     def apply(self, reply: DiagnosticReply, user_reports: list[str]) -> None:
         """Apply one valid turn, keeping reported details until an explicit correction."""

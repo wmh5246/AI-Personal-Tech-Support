@@ -1,8 +1,8 @@
-"""Exercise diagnostic consent and result handling with mocked OpenAI and disk measurements."""
+"""Exercise diagnostic consent and result handling with mocked OpenAI and measurements."""
 
 import json
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +12,14 @@ from streamlit.testing.v1 import AppTest
 
 from ai_service import AISettings
 from diagnostic_state import DiagnosticReply, FACT_LABELS, FactUpdates, GuidedStep, ReportedFact, Stage
-from diagnostic_tools import BYTES_PER_GIB, DiskSpaceResult
+from diagnostic_tools import (
+    BYTES_PER_GIB,
+    DiskSpaceResult,
+    NetworkAdapter,
+    NetworkStatusResult,
+    SystemInfoResult,
+    SystemResourcesResult,
+)
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
@@ -38,13 +45,64 @@ FAILED_MEASUREMENT = DiskSpaceResult(
     available_bytes=None,
     used_percent=None,
     collected_at=MEASUREMENT_TIME,
-    error="The Windows system drive measurement was unavailable.",
+    error="Windows could not read the system drive's capacity.",
+)
+SYSTEM_INFO = SystemInfoResult(
+    status="success",
+    windows_version="Windows 11",
+    windows_build=26100,
+    architecture="x64",
+    cpu_model="Example CPU",
+    logical_cpu_count=8,
+    total_ram_bytes=16 * BYTES_PER_GIB,
+    gpu_models=("Example GPU",),
+    collected_at=MEASUREMENT_TIME,
+    error=None,
+)
+SYSTEM_RESOURCES = SystemResourcesResult(
+    status="success",
+    cpu_percent=14.0,
+    total_memory_bytes=16 * BYTES_PER_GIB,
+    used_memory_bytes=6 * BYTES_PER_GIB,
+    available_memory_bytes=10 * BYTES_PER_GIB,
+    memory_percent=37.5,
+    sampling_seconds=0.35,
+    collected_at=MEASUREMENT_TIME,
+    error=None,
+)
+NETWORK_STATUS = NetworkStatusResult(
+    status="success",
+    active_adapters_detected=True,
+    adapters=(NetworkAdapter(adapter_type="Ethernet", operational_status="Up", link_speed_mbps=1000),),
+    external_connectivity="not_tested",
+    collected_at=MEASUREMENT_TIME,
+    error=None,
+)
+MEASUREMENTS = {
+    "check_disk_space": MEASUREMENT,
+    "get_system_info": SYSTEM_INFO,
+    "check_system_resources": SYSTEM_RESOURCES,
+    "check_network_status": NETWORK_STATUS,
+}
+NEW_TOOL_SCENARIOS = (
+    (
+        "get_system_info", "Check system specifications", "Check my system specifications.",
+        ("windows", "processor", "graphics"), ("Example CPU", "Example GPU"),
+    ),
+    (
+        "check_system_resources", "Check current system resources", "My computer is lagging.",
+        ("cpu", "memory"), ("14.0%", "37.5%"),
+    ),
+    (
+        "check_network_status", "Check network adapter status", "My Ethernet connection keeps dropping.",
+        ("adapters", "link speed"), ("Ethernet", "1000"),
+    ),
 )
 
 
-def tool_request(call_id=FIRST_CALL_ID, name="check_disk_space"):
+def tool_request(call_id=FIRST_CALL_ID, name="check_disk_space", arguments="{}"):
     call = ResponseFunctionToolCall(
-        arguments="{}",
+        arguments=arguments,
         call_id=call_id,
         id=f"fc_{call_id}",
         name=name,
@@ -76,7 +134,11 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.enterContext(patch("ai_service.load_ai_settings", return_value=AISettings(api_key="mock-key")))
         client = self.enterContext(patch("ai_service.OpenAI"))
         self.responses = client.return_value.__enter__.return_value.responses.create
-        self.collect = self.enterContext(patch("diagnostic_tools.check_disk_space", return_value=MEASUREMENT))
+        self.collectors = {
+            name: self.enterContext(patch(f"diagnostic_tools.{name}", return_value=result))
+            for name, result in MEASUREMENTS.items()
+        }
+        self.collect = self.collectors["check_disk_space"]
         self.app = AppTest.from_file(str(APP_PATH)).run()
         self.assertFalse(self.app.exception)
 
@@ -113,6 +175,10 @@ class DiagnosticConsentTests(unittest.TestCase):
         labels = {button.label for button in self.app.button}
         self.assertTrue({"Allow diagnostic", "Decline"}.isdisjoint(labels))
 
+    def assert_no_collection(self):
+        for collector in self.collectors.values():
+            collector.assert_not_called()
+
     def assert_function_output(self, expected, call_id=FIRST_CALL_ID):
         request = self.responses.call_args.kwargs
         self.assertIs(request["store"], False)
@@ -120,7 +186,12 @@ class DiagnosticConsentTests(unittest.TestCase):
         call_output = request["input"][-1]
         self.assertEqual(call_output["type"], "function_call_output")
         self.assertEqual(call_output["call_id"], call_id)
-        self.assertEqual(json.loads(call_output["output"]), expected)
+        self.assertEqual(json.loads(call_output["output"]), json.loads(json.dumps(expected)))
+
+    def assert_measurements(self, *names):
+        recorded = [(item.tool_name, item.result.as_payload()) for item in self.live_memory.diagnostic_results]
+        expected = [(name, asdict(MEASUREMENTS[name])) for name in names]
+        self.assertEqual(json.loads(json.dumps(recorded)), json.loads(json.dumps(expected)))
 
     def repeat_approval(self, consent_id):
         from app import submit_diagnostic_decision
@@ -146,7 +217,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.submit_problem()
         self.assertEqual(self.responses.call_count, 1)
         self.collect.assert_not_called()
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.assert_measurements()
         self.consent_button("Allow diagnostic")
         self.consent_button("Decline")
         self.assertTrue(self.app.chat_input[0].proto.disabled)
@@ -163,7 +234,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.collect.assert_called_once_with()
         self.assertEqual(self.responses.call_count, 2)
         self.assert_function_output(asdict(MEASUREMENT))
-        self.assertEqual(self.live_memory.disk_measurements, [MEASUREMENT])
+        self.assert_measurements("check_disk_space")
         self.assertEqual(self.live_memory.facts["symptoms"], ["low disk space warning"])
         self.assert_no_consent_buttons()
         self.assertIn("Review the storage categories next.", self.visible_text())
@@ -179,7 +250,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.repeat_approval(consent_id)
         self.collect.assert_called_once_with()
         self.assertEqual(self.responses.call_count, 2)
-        self.assertEqual(self.live_memory.disk_measurements, [MEASUREMENT])
+        self.assert_measurements("check_disk_space")
         self.assertEqual({metric.value for metric in self.app.metric}, metrics)
 
     def test_decline_continues_without_access_and_later_request_needs_approval(self):
@@ -196,17 +267,115 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assertEqual(self.responses.call_count, 2)
         self.assert_function_output({"status": "declined"})
         self.assertIn("Open Storage settings to inspect free space manually.", self.visible_text())
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.assert_measurements()
+        self.assertEqual(self.live_memory.declined_diagnostics, ["check_disk_space"])
         self.assert_no_consent_buttons()
 
         self.submit_problem("Can the app check free space now?")
         self.assertEqual(self.responses.call_count, 3)
+        notes = json.loads(self.responses.call_args.kwargs["input"][0]["content"].split("\n", 1)[1])
+        self.assertEqual(notes["declined_diagnostics"], ["check_disk_space"])
         self.collect.assert_not_called()
         self.assertNotEqual(self.consent_button("Allow diagnostic").key, first_allow_key)
         self.repeat_approval(first_consent_id)
         self.collect.assert_not_called()
         self.assertEqual(self.responses.call_count, 3)
         self.consent_button("Allow diagnostic")
+
+    def test_each_additional_tool_discloses_its_scope_and_runs_only_when_approved(self):
+        for name, title, problem, fields, readings in NEW_TOOL_SCENARIOS:
+            with self.subTest(tool=name):
+                self.click("new-session")
+                self.responses.reset_mock()
+                for collector in self.collectors.values():
+                    collector.reset_mock()
+                self.responses.side_effect = [tool_request(name=name), assistant_reply("Readings received.")]
+
+                self.submit_problem(problem)
+                self.assert_no_collection()
+                self.assert_measurements()
+                self.assertEqual(self.app.session_state.pending_diagnostic.request.tool_name, name)
+                pending = self.visible_text().lower()
+                for phrase in (title.lower(), "read-only", "openai", *fields):
+                    self.assertIn(phrase, pending)
+                self.assertRegex(pending, r"no external|does not contact|without contacting")
+                self.consent_button("Decline")
+
+                self.click(self.consent_button("Allow diagnostic").key)
+                self.collectors[name].assert_called_once_with()
+                for other_name, collector in self.collectors.items():
+                    if other_name != name:
+                        collector.assert_not_called()
+                self.assert_function_output(asdict(MEASUREMENTS[name]))
+                self.assertEqual(self.responses.call_count, 2)
+                self.assert_measurements(name)
+                self.assert_no_consent_buttons()
+                self.assertIn(title, self.visible_text())
+                self.assertIn("Readings received.", self.visible_text())
+                result_card = "\n".join([
+                    self.visible_text(),
+                    *(metric.value for metric in self.app.metric),
+                    *(progress.proto.text for progress in self.app.get("progress")),
+                ])
+                for reading in readings:
+                    self.assertIn(reading, result_card.replace(",", ""))
+
+    def test_each_additional_tool_can_be_declined_without_any_collection(self):
+        for name, _, problem, _, _ in NEW_TOOL_SCENARIOS:
+            with self.subTest(tool=name):
+                self.click("new-session")
+                self.responses.reset_mock()
+                self.responses.side_effect = [tool_request(name=name), assistant_reply("Continue with a manual check.")]
+
+                self.submit_problem(problem)
+                consent_id = self.app.session_state.pending_diagnostic.consent_id
+                self.click(self.consent_button("Decline").key)
+                self.repeat_approval(consent_id)
+
+                self.assert_no_collection()
+                self.assert_measurements()
+                self.assertEqual(self.live_memory.declined_diagnostics, [name])
+                self.assertEqual(self.responses.call_count, 2)
+                self.assert_function_output({"status": "declined"})
+                self.assertIn("Continue with a manual check.", self.visible_text())
+                self.assert_no_consent_buttons()
+
+    def test_different_tools_require_separate_permission_and_keep_prior_measurements(self):
+        first = "check_system_resources"
+        second = "check_network_status"
+        self.responses.side_effect = [
+            tool_request(name=first),
+            assistant_reply("The resource reading is a snapshot."),
+            tool_request(SECOND_CALL_ID, name=second),
+            assistant_reply("Adapter state and internet connectivity are separate."),
+            assistant_reply("I can use readings from both checks."),
+        ]
+        self.submit_problem("The computer lags during video calls.")
+        first_consent_id = self.app.session_state.pending_diagnostic.consent_id
+        self.click(self.consent_button("Allow diagnostic").key)
+        self.submit_problem("The connection also dropped during a call.")
+
+        self.repeat_approval(first_consent_id)
+        self.collectors[first].assert_called_once_with()
+        self.collectors[second].assert_not_called()
+        self.assert_measurements(first)
+
+        self.click(self.consent_button("Allow diagnostic").key)
+        self.assert_function_output(asdict(NETWORK_STATUS), SECOND_CALL_ID)
+        self.assert_measurements(first, second)
+        self.assertIn("Check current system resources", self.visible_text())
+        self.assertIn("Check network adapter status", self.visible_text())
+        self.submit_problem("What did the two diagnostics find?")
+
+        notes = json.loads(self.responses.call_args.kwargs["input"][0]["content"].split("\n", 1)[1])
+        expected = [{"tool_name": name, "result": asdict(MEASUREMENTS[name])} for name in (first, second)]
+        self.assertEqual(notes["diagnostic_results"], json.loads(json.dumps(expected)))
+        self.assertEqual(self.responses.call_count, 5)
+        self.collectors[first].assert_called_once_with()
+        self.collectors[second].assert_called_once_with()
+        self.click("new-session")
+        self.assert_measurements()
+        self.assertFalse(self.app.chat_message)
 
     def test_clarification_turn_can_request_a_diagnostic_before_manual_guidance(self):
         initial = "My computer has been running slowly lately."
@@ -230,7 +399,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.submit_problem(clarification)
         self.assertEqual(self.responses.call_count, 2)
         first, second = (call.kwargs for call in self.responses.call_args_list)
-        self.assertEqual([tool["name"] for tool in first["tools"]], ["check_disk_space"])
+        self.assertEqual({tool["name"] for tool in first["tools"]}, set(MEASUREMENTS))
         self.assertEqual(second["tools"], first["tools"])
         for request in (first, second):
             self.assertEqual(request["tool_choice"], "auto")
@@ -251,7 +420,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assertIn(manual_step.instructions, self.visible_text())
         self.assert_no_consent_buttons()
         self.collect.assert_not_called()
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.assert_measurements()
 
     def test_collection_failure_is_visible_without_recording_a_measurement(self):
         self.collect.return_value = FAILED_MEASUREMENT
@@ -263,8 +432,45 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assert_function_output(asdict(FAILED_MEASUREMENT))
         self.assertIn(FAILED_MEASUREMENT.error, self.visible_text())
         self.assertIn("Let's keep troubleshooting manually.", self.visible_text())
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.assert_measurements()
         self.assertFalse(self.app.metric)
+
+    def test_malformed_collector_result_does_not_reach_the_model_or_diagnostic_history(self):
+        name = "get_system_info"
+        self.collectors[name].return_value = {"private_field": "unexpected collector detail"}
+        self.responses.side_effect = [tool_request(name=name), assistant_reply("Continue with a manual check.")]
+        self.submit_problem("Check my system specifications.")
+        self.click(self.consent_button("Allow diagnostic").key)
+
+        self.collectors[name].assert_called_once_with()
+        output = self.responses.call_args.kwargs["input"][-1]["output"]
+        self.assertEqual(json.loads(output)["status"], "error")
+        self.assertNotIn("private_field", output)
+        self.assertNotIn("unexpected collector detail", self.visible_text())
+        self.assert_measurements()
+        self.assert_no_consent_buttons()
+
+    def test_partial_diagnostic_displays_and_keeps_the_available_measurements(self):
+        name = "get_system_info"
+        partial = replace(
+            SYSTEM_INFO,
+            status="partial",
+            gpu_models=None,
+            error="Some measurements were unavailable.",
+        )
+        self.collectors[name].return_value = partial
+        self.responses.side_effect = [tool_request(name=name), assistant_reply("Graphics details were unavailable.")]
+
+        self.submit_problem("Check my system specifications.")
+        self.click(self.consent_button("Allow diagnostic").key)
+
+        self.assert_function_output(asdict(partial))
+        self.assertIn("Partial result", self.visible_text())
+        self.assertIn("Example CPU", self.visible_text())
+        self.assertIn("Graphics models · Unavailable", self.visible_text())
+        record, = self.live_memory.diagnostic_results
+        self.assertEqual(record.tool_name, name)
+        self.assertEqual(record.result.as_payload(), asdict(partial))
 
     def test_api_failure_keeps_measurement_and_later_reply_receives_it_as_context(self):
         self.responses.side_effect = [
@@ -274,7 +480,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         ]
         self.submit_problem()
         self.click(self.consent_button("Allow diagnostic").key)
-        self.assertEqual(self.live_memory.disk_measurements, [MEASUREMENT])
+        self.assert_measurements("check_disk_space")
         self.assertTrue(self.app.metric)
         self.assertTrue(self.app.error)
         self.assertNotIn("internal client error", self.visible_text())
@@ -285,7 +491,7 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.assertEqual(self.responses.call_count, 2)
         self.submit_problem("Can you explain what that diagnostic measured?")
         notes = json.loads(self.responses.call_args.kwargs["input"][0]["content"].split("\n", 1)[1])
-        self.assertEqual(notes["disk_measurements"], [asdict(MEASUREMENT)])
+        self.assertEqual(notes["diagnostic_results"], [{"tool_name": "check_disk_space", "result": asdict(MEASUREMENT)}])
         self.assertTrue(self.app.metric)
         self.collect.assert_called_once_with()
         self.assertEqual(self.responses.call_count, 3)
@@ -299,12 +505,12 @@ class DiagnosticConsentTests(unittest.TestCase):
         self.submit_problem()
         self.click(self.consent_button("Allow diagnostic").key)
         self.submit_problem("Can you check again?")
-        self.assertEqual(self.live_memory.disk_measurements, [MEASUREMENT])
+        self.assert_measurements("check_disk_space")
         self.consent_button("Allow diagnostic")
         consent_id = self.app.session_state.pending_diagnostic.consent_id
 
         self.click("new-session")
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.assert_measurements()
         self.assertFalse(self.app.chat_message)
         self.assertFalse(self.app.metric)
         self.assert_no_consent_buttons()
@@ -323,15 +529,20 @@ class DiagnosticConsentTests(unittest.TestCase):
 
         self.submit_problem("My storage is full.")
         self.assertIn("Simulated response", self.visible_text())
-        self.collect.assert_not_called()
+        self.assert_no_collection()
         self.assertEqual(self.responses.call_count, 1)
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.assert_measurements()
 
     def test_unsupported_ai_request_never_offers_consent_or_executes(self):
-        self.responses.side_effect = [tool_request(name="read_files")]
-        self.submit_problem()
-        self.assertTrue(self.app.error)
-        self.assert_no_consent_buttons()
-        self.collect.assert_not_called()
-        self.assertEqual(self.responses.call_count, 1)
-        self.assertEqual(self.live_memory.disk_measurements, [])
+        self.responses.side_effect = [
+            tool_request(name="read_files"),
+            tool_request(name="check_network_status", arguments='{"destination":"example.invalid"}'),
+        ]
+        for request_count in (1, 2):
+            with self.subTest(request_count=request_count):
+                self.submit_problem()
+                self.assertTrue(self.app.error)
+                self.assert_no_consent_buttons()
+                self.assert_no_collection()
+                self.assertEqual(self.responses.call_count, request_count)
+                self.assert_measurements()

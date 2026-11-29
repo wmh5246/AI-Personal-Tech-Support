@@ -3,7 +3,6 @@
 import json
 import os
 import unittest
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,8 +24,14 @@ from ai_service import (
     get_live_reply,
     load_ai_settings,
 )
+from diagnostic_registry import DiagnosticRecord, DiagnosticResult
 from diagnostic_state import DiagnosticMemory, DiagnosticReply, FACT_LABELS, FactUpdates, Stage
-from diagnostic_tools import BYTES_PER_GIB, DiskSpaceResult
+from diagnostic_tools import BYTES_PER_GIB
+
+
+REGISTERED_TOOLS = {
+    "check_disk_space", "get_system_info", "check_system_resources", "check_network_status",
+}
 
 
 def disk_call(**changes) -> ResponseFunctionToolCall:
@@ -116,13 +121,14 @@ class AIServiceTests(unittest.TestCase):
         self.assertIs(request["parallel_tool_calls"], False)
         self.assertEqual(request["tool_choice"], "auto")
         self.assertEqual(request["include"], ["reasoning.encrypted_content"])
-        self.assertEqual(len(request["tools"]), 1)
-        tool = request["tools"][0]
-        self.assertEqual((tool["type"], tool["name"], tool["strict"]), ("function", "check_disk_space", True))
-        self.assertEqual(
-            tool["parameters"],
-            {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
-        )
+        self.assertEqual(len(request["tools"]), len(REGISTERED_TOOLS))
+        self.assertEqual({tool["name"] for tool in request["tools"]}, REGISTERED_TOOLS)
+        for tool in request["tools"]:
+            self.assertEqual((tool["type"], tool["strict"]), ("function", True))
+            self.assertEqual(
+                tool["parameters"],
+                {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            )
         self.assertTrue(request["text"]["format"]["strict"])
         self.assertEqual(request["text"]["format"]["schema"], DiagnosticReply.model_json_schema())
         self.assertIn("diagnostic_to_offer", request["text"]["format"]["schema"]["required"])
@@ -238,18 +244,23 @@ class AIServiceTests(unittest.TestCase):
                 self.assertEqual(update.citation_ids, expected)
 
     def test_valid_tool_call_becomes_pending_without_a_second_request(self):
-        self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
-        pending = get_live_reply(self.settings, self.history, None, self.memory)
+        for name in REGISTERED_TOOLS:
+            with self.subTest(name=name):
+                self.create_response.reset_mock()
+                call = disk_call(name=name)
+                self.create_response.return_value = SimpleNamespace(status="completed", output=[call], output_text="")
+                pending = get_live_reply(self.settings, self.history, None, self.memory)
 
-        self.assertIsInstance(pending, PendingDiagnostic)
-        self.assertEqual(pending.call_id, "call_storage")
-        self.create_response.assert_called_once()
-        self.assertNotIn("My Wi-Fi drops.", repr(pending))
+                self.assertIsInstance(pending, PendingDiagnostic)
+                self.assertEqual(pending.call_id, call.call_id)
+                self.assertEqual(pending.tool_name, name)
+                self.create_response.assert_called_once()
+                self.assertNotIn("My Wi-Fi drops.", repr(pending))
 
     def test_structured_diagnostic_choice_becomes_pending_only_after_a_native_call(self):
-        native_call = disk_call(call_id="call_selected_by_provider")
+        native_call = disk_call(name="check_system_resources", call_id="call_selected_by_provider")
         self.create_response.side_effect = [
-            structured_diagnostic_offer("check_disk_space"),
+            structured_diagnostic_offer(native_call.name),
             SimpleNamespace(status="completed", output=[native_call], output_text=""),
         ]
 
@@ -257,10 +268,11 @@ class AIServiceTests(unittest.TestCase):
 
         self.assertIsInstance(pending, PendingDiagnostic)
         self.assertEqual(pending.call_id, native_call.call_id)
+        self.assertEqual(pending.tool_name, native_call.name)
         self.assertEqual(self.create_response.call_count, 2)
         first, retry = (call.kwargs for call in self.create_response.call_args_list)
         self.assertEqual(first["tool_choice"], "auto")
-        self.assertEqual(retry["tool_choice"], {"type": "function", "name": "check_disk_space"})
+        self.assertEqual(retry["tool_choice"], {"type": "function", "name": native_call.name})
         for request in (first, retry):
             self.assertIs(request["store"], False)
             self.assertNotIn("previous_response_id", request)
@@ -276,6 +288,17 @@ class AIServiceTests(unittest.TestCase):
                     get_live_reply(self.settings, self.history, None, self.memory)
                 self.assertEqual(self.create_response.call_count, request_count)
                 self.assertNotIn("unregistered_tool", str(raised.exception))
+
+    def test_structured_fallback_rejects_a_different_registered_native_call(self):
+        self.create_response.side_effect = [
+            structured_diagnostic_offer("get_system_info"),
+            SimpleNamespace(status="completed", output=[disk_call(name="check_network_status")], output_text=""),
+        ]
+
+        with self.assertRaisesRegex(AIServiceError, "unsupported diagnostic request"):
+            get_live_reply(self.settings, self.history, None, self.memory)
+
+        self.assertEqual(self.create_response.call_count, 2)
 
     def test_tool_result_follow_up_rejects_structured_diagnostic_choices(self):
         self.create_response.side_effect = [
@@ -338,20 +361,29 @@ class AIServiceTests(unittest.TestCase):
 
     def test_retained_measurements_include_a_utc_reference_time_for_reuse(self):
         reference_time = datetime(2026, 11, 29, 12, tzinfo=UTC)
-        measurements = [
-            DiskSpaceResult(
-                status="success",
-                drive="C:",
-                total_bytes=16 * BYTES_PER_GIB,
-                used_bytes=12 * BYTES_PER_GIB,
-                available_bytes=4 * BYTES_PER_GIB,
-                used_percent=75.0,
-                collected_at=(reference_time - timedelta(minutes=minutes)).isoformat(),
-                error=None,
-            )
+        disk_measurements = [
+            DiagnosticRecord("check_disk_space", DiagnosticResult(
+                "success",
+                (reference_time - timedelta(minutes=minutes)).isoformat(),
+                None,
+                {
+                    "drive": "C:",
+                    "total_bytes": 16 * BYTES_PER_GIB,
+                    "used_bytes": 12 * BYTES_PER_GIB,
+                    "available_bytes": 4 * BYTES_PER_GIB,
+                    "used_percent": 75.0,
+                },
+            ))
             for minutes in range(MAX_CONTEXT_MEASUREMENTS + 1, 0, -1)
         ]
-        self.memory.disk_measurements.extend(measurements)
+        network_measurement = DiagnosticRecord("check_network_status", DiagnosticResult(
+            "partial",
+            (reference_time - timedelta(minutes=10)).isoformat(),
+            "Some measurements were unavailable.",
+            {"active_adapters_detected": None, "adapters": [], "external_connectivity": "not_tested"},
+        ))
+        self.memory.diagnostic_results.extend([network_measurement, *disk_measurements])
+        self.memory.declined_diagnostics.append("get_system_info")
         self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
 
         with patch("ai_service.datetime", wraps=datetime) as service_clock:
@@ -361,20 +393,27 @@ class AIServiceTests(unittest.TestCase):
         request = self.create_response.call_args.kwargs
         notes = json.loads(request["input"][0]["content"].split("\n", 1)[1])
         self.assertEqual(notes["diagnostic_context_at"], reference_time.isoformat())
-        self.assertEqual(notes["disk_measurements"], [asdict(item) for item in measurements[-MAX_CONTEXT_MEASUREMENTS:]])
-        self.assertEqual(self.memory.disk_measurements, measurements)
+        self.assertEqual(notes["diagnostic_results"], [
+            {"tool_name": record.tool_name, "result": record.result.as_payload()}
+            for record in [network_measurement, *disk_measurements[-MAX_CONTEXT_MEASUREMENTS:]]
+        ])
+        self.assertEqual(self.memory.diagnostic_results, [network_measurement, *disk_measurements])
+        self.assertEqual(notes["declined_diagnostics"], ["get_system_info"])
         self.assertIn("First reuse a recent successful measurement", request["instructions"])
+        self.assertIn("Do not reoffer a declined tool", request["instructions"])
 
     def test_invalid_tool_requests_fail_safely(self):
         for items in [
             [disk_call(name="unregistered_name")],
             [disk_call(namespace="unregistered_namespace")],
             [disk_call(arguments='{"drive": "D:"}')],
+            [disk_call(name="check_network_status", arguments='{"destination": "example.com"}')],
             [disk_call(arguments="[]")],
             [disk_call(arguments="")],
             [disk_call(call_id=" ")],
             [disk_call(status="incomplete")],
             [disk_call(), disk_call(call_id="call_another")],
+            [disk_call(), disk_call(name="get_system_info", call_id="call_another")],
             [SimpleNamespace(type="custom_tool_call")],
         ]:
             with self.subTest(items=items):
@@ -452,6 +491,7 @@ class AIServiceTests(unittest.TestCase):
             self.assertEqual(request["model"], self.settings.model)
             self.assertTrue(request["text"]["format"]["strict"])
         self.assertEqual(follow_up["tool_choice"], "none")
+        self.assertEqual(follow_up["tools"], first["tools"])
         self.assertEqual(follow_up["instructions"], first["instructions"])
         self.assertEqual(follow_up["input"][:-1], [*first["input"], reasoning, call])
         result = follow_up["input"][-1]

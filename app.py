@@ -1,6 +1,6 @@
 """Streamlit entry point for the local Windows troubleshooting interface."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 from uuid import uuid4
@@ -31,7 +31,8 @@ from diagnostic_state import (
     StepFeedback,
     StepOutcome,
 )
-from diagnostic_tools import BYTES_PER_GIB, DiskSpaceResult, check_disk_space
+from diagnostic_registry import DIAGNOSTIC_TOOLS, DiagnosticRecord, DiagnosticResult, DiagnosticTool
+from diagnostic_tools import BYTES_PER_GIB
 from knowledge_base import KnowledgeDocument, RetrievalResult, resolve_citations, retrieve_references
 from troubleshooting import CATEGORY_LABELS, QUICK_STARTS, detect_preview_category, placeholder_reply
 
@@ -47,7 +48,8 @@ class ChatMessage(TypedDict):
     step: NotRequired[GuidedStep]
     feedback: NotRequired[StepFeedback]
     diagnostic_status: NotRequired[Literal["pending", "finished", "declined", "cancelled"]]
-    disk_result: NotRequired[DiskSpaceResult]
+    diagnostic_tool: NotRequired[str]
+    diagnostic_result: NotRequired[DiagnosticResult]
 
 
 @dataclass
@@ -150,7 +152,8 @@ def change_preview_mode() -> None:
 def submit_diagnostic_decision(consent_id: str, approved: bool) -> None:
     consent = st.session_state.pending_diagnostic
     if (
-        not st.session_state.preview_mode
+        type(approved) is bool
+        and not st.session_state.preview_mode
         and consent is not None
         and consent.consent_id == consent_id
         and consent.decision is None
@@ -242,10 +245,10 @@ def render_session_details(memory: DiagnosticMemory) -> None:
                 st.text(f"{feedback.title} · {feedback.outcome.value}")
                 if feedback.details:
                     st.text(feedback.details)
-        if memory.disk_measurements:
-            latest = memory.disk_measurements[-1]
-            st.caption("Latest local disk measurement")
-            st.text(f"{latest.drive} · {format_gib(latest.available_bytes)} available")
+        if memory.diagnostic_results:
+            latest = memory.diagnostic_results[-1]
+            st.caption("Latest local measurement")
+            st.text(f"{DIAGNOSTIC_TOOLS[latest.tool_name].title} · {latest.result.collected_at}")
 
 
 def render_step_status() -> None:
@@ -320,42 +323,89 @@ def render_message(message: ChatMessage) -> None:
                 st.caption("General AI guidance · No knowledge base sources cited for this reply.")
 
 
-def format_gib(value: int) -> str:
-    return f"{value / BYTES_PER_GIB:,.2f} GiB"
+def format_diagnostic_value(value, unit: str) -> str:
+    if value is None:
+        return "Unavailable"
+    if unit == "gib":
+        return f"{value / BYTES_PER_GIB:,.2f} GiB"
+    if unit == "percent":
+        return f"{value:.1f}%"
+    if unit == "seconds":
+        return f"{value:.2f} s"
+    if unit == "boolean":
+        return "Yes" if value else "No"
+    if unit == "list":
+        return ", ".join(value) if value else "None reported"
+    if value == "not_tested":
+        return "Not tested"
+    return str(value)
+
+
+def render_diagnostic_result(tool: DiagnosticTool, result: DiagnosticResult) -> None:
+    if result.status == "error":
+        st.warning(f"Diagnostic could not complete. {result.error}")
+        st.caption(f"Attempted {result.collected_at}")
+        return
+
+    status = "Completed" if result.status == "success" else "Partial result"
+    st.caption(f"{status} · Measured on this computer")
+    st.caption(f"Collected {result.collected_at}")
+    if result.error:
+        st.caption(result.error)
+
+    metrics = [field for field in tool.display_fields if field.unit == "gib"]
+    if metrics:
+        for column, metric in zip(st.columns(len(metrics), gap="small"), metrics, strict=True):
+            column.metric(metric.label, format_diagnostic_value(result.measurements.get(metric.key), metric.unit))
+
+    for field in tool.display_fields:
+        value = result.measurements.get(field.key)
+        if field.unit == "gib":
+            continue
+        if field.unit == "percent" and value is not None:
+            st.progress(value / 100, text=f"{field.label} · {format_diagnostic_value(value, field.unit)}")
+        elif field.unit == "adapters" and value:
+            st.caption(field.label)
+            for adapter in value:
+                speed = adapter["link_speed_mbps"]
+                speed_text = f"{speed:,} Mbps" if speed is not None else "Link speed unavailable"
+                st.text(f'{adapter["adapter_type"]} · {adapter["operational_status"].capitalize()} · {speed_text}')
+        elif field.unit == "adapters":
+            st.text(f"{field.label} · No adapter details reported")
+        else:
+            st.text(f"{field.label} · {format_diagnostic_value(value, field.unit)}")
 
 
 def render_diagnostic_card(message: ChatMessage) -> None:
     status = message["diagnostic_status"]
-    with st.chat_message("assistant", avatar=":material/hard_drive:"):
+    tool = DIAGNOSTIC_TOOLS.get(message.get("diagnostic_tool", ""))
+    with st.chat_message("assistant", avatar=":material/monitor_heart:"):
         with st.container(border=True):
-            st.markdown("**Check system drive disk space**")
+            if tool is None:
+                st.caption("Diagnostic unavailable")
+                return
+            st.markdown(f"**{tool.title}**")
             if status == "pending":
-                render_diagnostic_permission()
+                render_diagnostic_permission(tool)
             elif status == "declined":
-                st.caption("Declined · No disk information collected")
+                st.caption("Declined · No diagnostic information collected")
             elif status == "cancelled":
-                st.caption("Cancelled · No disk information collected")
+                st.caption("Cancelled · No diagnostic information collected")
             else:
-                result = message["disk_result"]
-                if result.status == "error":
-                    st.warning(f"Diagnostic could not complete. {result.error}")
-                    return
-                st.caption("Completed · Measured on this computer")
-                st.text(f"System drive {result.drive} · Collected {result.collected_at}")
-                total, used, available = st.columns(3, gap="small")
-                total.metric("Total capacity", format_gib(result.total_bytes))
-                used.metric("Used storage", format_gib(result.used_bytes))
-                available.metric("Available storage", format_gib(result.available_bytes))
-                st.progress(result.used_percent / 100, text=f"Disk usage · {result.used_percent:.1f}%")
+                render_diagnostic_result(tool, message["diagnostic_result"])
 
 
-def render_diagnostic_permission() -> None:
+def render_diagnostic_permission(tool: DiagnosticTool) -> None:
     consent = st.session_state.pending_diagnostic
+    if consent is None or consent.request.tool_name != tool.name:
+        return
     st.caption("Requested by AI · Awaiting permission")
+    st.markdown(tool.purpose)
     st.markdown(
-        "Checking the Windows system drive can help determine whether there is too little space for the task. "
-        "This **read-only** check collects the drive letter, storage totals, usage percentage, and collection time."
+        f"**Collected by this read-only check**\n\n{tool.collected_information} "
+        "The result includes its status and collection time."
     )
+    st.markdown(tool.privacy)
     st.markdown(
         "Approval applies to this check only. The app sends the result to **OpenAI** for interpretation "
         "and may include it in later live replies during this session."
@@ -462,22 +512,33 @@ def collect_pending_diagnostic(settings: AISettings) -> tuple[DiagnosticConsent,
     if st.session_state.preview_mode or not settings.api_key:
         cancel_pending_diagnostic()
         return None
-    if consent.decision is None:
+    if type(consent.decision) is not bool:
         return None
 
     st.session_state.pending_diagnostic = None
     card = st.session_state.messages[consent.message_index]
+    tool = DIAGNOSTIC_TOOLS.get(consent.request.tool_name)
+    if tool is None or card.get("diagnostic_tool") != tool.name or card["diagnostic_status"] != "pending":
+        card["diagnostic_status"] = "cancelled"
+        st.session_state.reply_error = "The requested diagnostic is unavailable. Continue troubleshooting in chat."
+        return None
+
+    memory = st.session_state.diagnostics["live"]
     if not consent.decision:
         card["diagnostic_status"] = "declined"
+        if tool.name not in memory.declined_diagnostics:
+            memory.declined_diagnostics.append(tool.name)
         return consent, {"status": "declined"}
 
-    # PendingDiagnostic represents the sole approved function. Model input cannot select a path or vary this call.
-    result = check_disk_space()
-    card["disk_result"] = result
+    # The decision applies only to this card. Handlers take no model-provided arguments.
+    result = tool.run()
+    card["diagnostic_result"] = result
     card["diagnostic_status"] = "finished"
-    if result.status == "success":
-        st.session_state.diagnostics["live"].disk_measurements.append(result)
-    return consent, asdict(result)
+    if tool.name in memory.declined_diagnostics:
+        memory.declined_diagnostics.remove(tool.name)
+    if result.status in ("success", "partial"):
+        memory.diagnostic_results.append(DiagnosticRecord(tool.name, result))
+    return consent, result.as_payload()
 
 
 def interpret_diagnostic(settings: AISettings, consent: DiagnosticConsent, outcome: dict) -> None:
@@ -534,7 +595,10 @@ def reply_to_pending_message(settings: AISettings) -> None:
             return
         if isinstance(update, PendingDiagnostic):
             st.session_state.pending_diagnostic = DiagnosticConsent(update, len(messages), retrieval.documents)
-            card: ChatMessage = {"role": "diagnostic", "text": "", "mode": "live", "diagnostic_status": "pending"}
+            card: ChatMessage = {
+                "role": "diagnostic", "text": "", "mode": "live",
+                "diagnostic_status": "pending", "diagnostic_tool": update.tool_name,
+            }
             messages.append(card)
             render_message(card)
         else:

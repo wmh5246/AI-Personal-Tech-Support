@@ -2,7 +2,7 @@
 
 AI Personal Tech Support is an individual IST 440W capstone for ordinary Windows PC users. It provides a local help desk interface with beginner-friendly AI replies and an optional scripted preview.
 
-You can describe any Windows PC problem or choose one of five quick starts for Internet & Wi-Fi, Slow PC, Storage, Audio & Drivers, or Overheating & Gaming. Live replies can cite official support pages, guide you through one manual step at a time, and offer to measure system-drive space with your permission. The sidebar shows the current category, diagnostic stage, and notes. **New troubleshooting session** clears the chat, category, notes, sources, steps, and measurements.
+You can describe any Windows PC problem or choose one of five quick starts for Internet & Wi-Fi, Slow PC, Storage, Audio & Drivers, or Overheating & Gaming. Live replies can cite official support pages, guide you through one manual step at a time, and offer read-only Windows diagnostics with your permission. The sidebar shows the current category, diagnostic stage, and notes. **New troubleshooting session** clears the chat, category, notes, sources, steps, and measurements.
 
 ## Windows prerequisites
 
@@ -60,7 +60,7 @@ Keep PowerShell open while using the app. Press **Ctrl+C** in that window to sto
 
 ### Choose a reply mode
 
-- **Live AI.** The app starts in live mode when a key is configured. The app searches the bundled knowledge base locally. Sending a chat message or step feedback shares up to 11 recent live-mode messages, retained diagnostic notes and step outcomes, any manual category selection, matching reference summaries, and up to three previously approved disk measurements with OpenAI. Leave out passwords and other sensitive information. The first request can return structured guidance or propose a diagnostic. Each request is capped at 1,000 output tokens with no automatic retries.
+- **Live AI.** The app starts in live mode when a key is configured. The app searches the bundled knowledge base locally. Sending a chat message or step feedback shares up to 11 recent live-mode messages, retained diagnostic notes and step outcomes, any manual category selection, matching reference summaries, and a bounded set of recent approved diagnostic results with OpenAI. Leave out passwords and other sensitive information. The first request can return structured guidance or propose a diagnostic. Each request is capped at 1,000 output tokens with no automatic retries.
 - **Simulated preview.** Turn on **Simulated preview** in the sidebar to use local keyword matching and scripted replies. Preview is the default when the key is missing. It bypasses knowledge retrieval, local diagnostics, and OpenAI. Preview messages and notes stay local, including when you switch back to live mode.
 
 ### Follow a diagnostic session
@@ -77,14 +77,23 @@ A guided step shows a title, manual instructions, what to look for, and any safe
 
 Troubleshooting actions are manual. When appropriate, the assistant starts with an observation or a reversible action and explains risks before more disruptive steps. The conversation can be reset locally at any time.
 
-### Check the Windows system drive
+### Available diagnostics
 
-The OpenAI Responses API offers one strict zero-argument function, `check_disk_space`. On each live chat turn, the model chooses what information would help next and compares that need with the available tools before suggesting a manual check. It can ask a clarifying question first, then offer the tool once it has enough context. A recent approved measurement can answer a later question when it covers the same drive and circumstances. Manual steps are available if you decline a check, the tool is unavailable or fails, or the information falls outside its scope. The app validates each proposed check and pauses for permission. The permission card explains the purpose, what the read-only check collects, and where the result is sent. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
+| Diagnostic | What it measures | How it collects the data |
+| --- | --- | --- |
+| System drive disk space | Windows system drive letter, total, used and available capacity, and percentage used. | Asks Windows for the system directory, then uses Python's `shutil.disk_usage` on that drive root. |
+| System information | Windows version and build, native architecture, CPU model and logical processor count, installed RAM, and GPU models when available. | Uses Windows system information and a fixed local query for graphics model names. |
+| System resource usage | Overall CPU usage over a short interval, duration of the sample, and total, used and available physical memory. | Samples Windows CPU timing counters and reads Windows physical memory information. Used memory is total minus available. |
+| Network status | Whether an active adapter was detected, adapter types, operational status, and link speeds when exposed by Windows. | Runs a fixed local Windows adapter query for the required fields. Internet connectivity is reported as untested. |
 
-- **Allow diagnostic** authorizes one check. The standard-library code asks Windows where the system directory is installed and uses `shutil.disk_usage` on that drive root. It collects the drive letter, total, used and available space, percentage used, a UTC timestamp, and success or error status. The card shows capacities in GiB. The API receives exact byte counts. The check requires no administrator access and performs no file scans, shell commands, or changes to the PC.
-- **Decline** skips the local check. The app sends the decline outcome to OpenAI so it can continue troubleshooting without a new measurement. Switching to **Simulated preview** or starting a new session cancels a pending request.
+The diagnostics use the standard library and Windows interfaces, so the existing setup commands install all required Python packages. Graphics and adapter data use bounded, fixed local CIM queries through the Windows PowerShell included with Windows. The checks run under a standard user account. Windows may report only some of the fields. Cards show capacities in GiB, percentages, sampling duration in seconds, and link speeds in Mbps. The API receives exact byte counts and each result's UTC timestamp and status. [Microsoft GetSystemTimes reference](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes) · [Microsoft CIM query reference](https://learn.microsoft.com/en-us/powershell/module/cimcmdlets/get-ciminstance)
 
-The model can return a function call directly or name a registered tool in its structured reply. In the second case, the app makes one additional request to obtain the model-selected function call before asking for consent. The app displays the local outcome before requesting interpretation. It pairs the result or decline with the tool-call ID and replays the necessary conversation context in one follow-up request. Every request uses `store=False`, and the follow-up disables further tool calls. A failed AI follow-up leaves the measured card available in the chat. The app keeps successful measurements separate from reported facts for the active session. The model may use the most recent approved measurements in later live replies. [OpenAI guide to stateless reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses)
+[diagnostic_registry.py](diagnostic_registry.py) defines the four tool schemas, consent disclosures, execution handlers, result validation, and display fields. On each live turn, the model compares the observation that would help next with these tool definitions. It can ask a clarifying question, use a relevant recent result, or propose one tool. A structured reply that explicitly selects a registered tool can trigger one additional API request to obtain its native function call. The registry accepts zero arguments for each tool. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
+
+- **Allow diagnostic** authorizes the specific read-only check shown in the card and shares the listed result with OpenAI for interpretation. The local checks make no network requests. The adapter check omits names, identifiers, addresses, and Wi-Fi credentials. The hardware and resource tools collect no computer names, serial numbers, or process lists.
+- **Decline** skips collection and lets troubleshooting continue manually. The assistant can use a different relevant diagnostic on a later turn, and each new check requires its own consent. **Simulated preview** or **New troubleshooting session** cancels a pending request.
+
+The app displays the outcome before sending one interpretation request paired with the original tool-call ID. Every request uses `store=False`. The interpretation request disables tool calls. A failed interpretation leaves the card in the chat. The active session retains approved measurements separately from reported facts and can share relevant recent results across tools on later live turns. A new session clears the cards and measurements. [OpenAI guide to stateless reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses)
 
 ## Local knowledge base
 
@@ -152,10 +161,19 @@ To review proactive selection, start a fresh live session for each prompt below.
 
 For a two-turn check, send `My computer has been running slowly lately.` and wait for a clarifying question. Reply `Slow all the time.` Once the assistant has enough context to check system-drive capacity, expect the diagnostic permission card. Choose **Decline** to verify that the conversation can continue with manual guidance.
 
-To verify the actual Windows drive lookup separately from the AI and browser, run this command from the project root. It performs one local read-only check and prints just the verification status.
+To review each tool, try these prompts in separate live sessions. Check the permission card before approving or declining.
+
+| Test prompt | Expected diagnostic |
+| --- | --- |
+| Windows tells me the system drive is almost full. | System drive disk space. Compare the result with **Settings → System → Storage**. |
+| I need the CPU, graphics model and installed RAM on this PC to check a game's requirements. | System information. Compare with **Settings → System → About** and the display adapter section of Device Manager. |
+| The whole PC is slow right now. Can you see whether the CPU or RAM is under load? | System resource usage. Compare with Task Manager during the slowdown. Values can change between samples. |
+| Web pages will not load on this PC. Is its Wi-Fi or Ethernet adapter active? | Network status. Compare with **Settings → Network & internet**. An active adapter alone cannot confirm internet access. |
+
+To verify all four local collectors independently of the browser and OpenAI, run this from the project root. It performs the read-only checks and prints only their status.
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from diagnostic_tools import check_disk_space; result = check_disk_space(); assert result.status == 'success', result.error; print('System drive measurement succeeded.')"
+.\.venv\Scripts\python.exe -c "from diagnostic_registry import DIAGNOSTIC_TOOLS; print({name: tool.run().status for name, tool in DIAGNOSTIC_TOOLS.items()})"
 ```
 
 ### Milestone 6 live AI validation
@@ -164,11 +182,21 @@ The project owner tested the live OpenAI integration using simulated user-report
 
 These results describe how the application responded to simulated reports and outcomes. They provide no evidence of an actual hardware repair.
 
+### Milestone 8 manual validation
+
+The project owner verified that the model proactively offered system resource, system specification, and network diagnostics. The app collected and displayed actual local measurements, requested separate consent for each check in a sequence, and let the model reason from multiple results in the same session. Declining a request let troubleshooting continue without collecting data. The review also verified that a session reset cleared the visible diagnostic results.
+
 ## Current limitations
 
 Live replies, categories, stage, citation choices, and steps depend on the model and the details you provide. TF-IDF depends on word overlap. It can miss unfamiliar wording or multiple issues in one report, and its handling of findings that contradict an earlier cause uses a few text patterns. A reported capacity can lower the relevance of storage references, but the app cannot confirm which drive it describes or whether Windows has enough space. The corpus covers the five specialized topics, so General Troubleshooting often has no matching references. The simulated preview demonstrates category and initial-stage behavior with keyword rules and scripted questions. It bypasses live step creation and retrieval. Messages are limited to 2,000 characters. Chat, notes, sources, and outcomes are kept in the active Streamlit session.
 
-The disk check measures available space on the Windows system drive of the computer running Streamlit. It records a point-in-time capacity snapshot. It cannot diagnose disk health, identify what uses the space, or determine the capacity of a different installation drive. Live tool selection and interpretation depend on the configured model. Use a model that supports both function calling and Structured Outputs.
+Model-driven tool selection can vary between identical inputs. A relevant clarifying question is an acceptable first response when the answer could change which diagnostic is useful. Milestone 10 will evaluate tool-selection consistency further. Live mode requires a model that supports both function calling and Structured Outputs.
+
+### Measurement limits and units
+
+- **Disk and resources.** Disk capacity covers the Windows system drive of the machine running Streamlit. The CPU check uses a nominal 0.25-second sample and displays the actual sampling duration. Memory usage reflects the moment of collection. A normal snapshot cannot rule out an intermittent performance problem. Overall CPU usage is unavailable when Windows reports multiple processor groups.
+- **Hardware and network.** Windows may omit hardware properties or adapter speeds. PowerShell or CIM restrictions can produce partial results. The network diagnostic reads local adapter status and link speed and reports internet reachability as untested. An active adapter alone cannot confirm internet access.
+- **Units.** Diagnostic cards label disk and memory capacities in GiB, utilization in percent, CPU sampling duration in seconds, and link speed in Mbps. The app sends capacity values to OpenAI in bytes. Use matching units and sampling intervals when comparing the card with Windows tools.
 
 ### Windows Update classification and retrieval
 
