@@ -49,11 +49,6 @@
     color: #ccdbef;
 }
 
-.st-key-support-intro > div:first-child p {
-    color: #a3daff;
-    font-weight: 600;
-}
-
 .st-key-quick-starts button {
     min-height: 4.35rem;
     padding: 0.6rem 0.75rem;

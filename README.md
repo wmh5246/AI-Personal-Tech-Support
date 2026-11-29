@@ -64,10 +64,10 @@ Keep PowerShell open while using the app. Press **Ctrl+C** in that window to sto
 
 ### Find your way around
 
-The homepage shows the current reply mode, a problem input, and five **Quick starts**. Sending the first message opens the troubleshooting workspace.
+Both views show the **AI Personal Tech Support** header. The homepage also shows the current reply mode, a problem input, and five **Quick starts**. Sending the first message opens the troubleshooting workspace with a compact header.
 
 - The **left sidebar** holds **New troubleshooting session**, **Saved sessions**, the reply mode switch, **API configuration**, and **History & privacy**. Starting a new session clears the active chat, category, notes, sources, steps, and measurements.
-- The **conversation** shows the session title, status, replies, numbered citations, guided steps, diagnostic requests and results, and the outcome. The chat input stays at the bottom as the session grows.
+- The **conversation** shows the session status, replies, numbered citations, guided steps, diagnostic requests and results, and the outcome. The chat input stays at the bottom as the session grows. Saved session titles appear in the sidebar.
 - **Session details** shows the category and stage, diagnostic notes, troubleshooting activity, measurement summaries, retrieved references, and the report download. This panel sits to the right of the conversation on wide windows and below it on smaller ones.
 
 ### Choose a reply mode
@@ -154,7 +154,7 @@ Try these scenarios in the browser.
 | Action | Expected outcome |
 | --- | --- |
 | Open the app. | The homepage shows the reply mode, a problem input, and five **Quick starts**. The sidebar offers session navigation and settings. |
-| Turn on **Simulated preview**, select **Internet & Wi-Fi**, and send `My Wi-Fi disconnects during video calls.` | The workspace shows a titled conversation and **Session details** with the category and status. Your message and a **Simulated response · Placeholder** appear without using the API. |
+| Turn on **Simulated preview**, select **Internet & Wi-Fi**, and send `My Wi-Fi disconnects during video calls.` | The workspace keeps the **AI Personal Tech Support** heading and shows the category and status in **Session details**. Your message and a **Simulated response · Placeholder** appear without using the API. |
 | In live mode, send `My PC is acting up.` | A loading indicator appears while the app waits for OpenAI. The live reply asks what is happening, the category remains unselected, and the stage is **Problem identification**. |
 | Follow up with `My Windows 11 laptop drops Wi-Fi during calls. My phone stays connected.` | **Session details** shows **Internet & Wi-Fi**. **Retrieved references** can show matching entries, and **Diagnostic notes** can show Windows 11 and the reported symptoms. |
 | Open **Change category** in **Session details** and choose **Storage**. Open it again and choose **Use automatic category**. | **Session details** shows the manual selection, then returns to the detected category. The conversation stays visible and the controls make no API requests. |

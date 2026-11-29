@@ -46,6 +46,13 @@ class TroubleshootingAppTests(unittest.TestCase):
     def assert_workspace_contains(self, text):
         self.assertTrue(any(text in item.value for item in self.app.main.markdown))
 
+    def assert_application_header(self):
+        self.assertEqual([item.value for item in self.app.main.title], ["AI Personal Tech Support"])
+        self.assertIn(
+            "Guided Windows troubleshooting with local diagnostics, trusted references, and session history.",
+            [item.value for item in self.app.main.caption],
+        )
+
     def assert_empty_workspace(self):
         self.assertIsNone(self.app.session_state.category)
         self.assertIsNone(self.app.session_state.last_retrieval)
@@ -56,7 +63,7 @@ class TroubleshootingAppTests(unittest.TestCase):
         self.assertFalse(self.app.main.get("download_button"))
 
     def test_initial_screen(self):
-        self.assertEqual(self.app.title[0].value, "AI Personal Tech Support")
+        self.assert_application_header()
         self.assert_empty_workspace()
         self.assertEqual(len(self.app.chat_message), 0)
 
@@ -118,6 +125,7 @@ class TroubleshootingAppTests(unittest.TestCase):
         self.app.chat_input[0].set_value("x" * 2001).run()
         self.assertFalse(self.app.exception)
         self.assertEqual(self.app.chat_message[0].text[0].value, "x" * 2000)
+        self.assert_application_header()
 
     def test_new_session_clears_history_category_and_error(self):
         self.app.button(key="category-audio").click().run()

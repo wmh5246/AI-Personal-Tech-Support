@@ -1,7 +1,6 @@
 """Streamlit entry point for the local Windows troubleshooting interface."""
 
 from dataclasses import dataclass, field
-from html import escape
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 from uuid import uuid4
@@ -992,12 +991,15 @@ def render_chat_input(settings: AISettings) -> None:
     )
 
 
+def render_application_header() -> None:
+    st.title("AI Personal Tech Support", anchor=False)
+    st.caption("Guided Windows troubleshooting with local diagnostics, trusted references, and session history.")
+
+
 def render_home(settings: AISettings) -> None:
     with st.container(key="welcome-screen"):
         with st.container(key="support-intro"):
-            st.markdown(":material/desktop_windows: Windows PC troubleshooting")
-            st.title("AI Personal Tech Support", anchor=False)
-            st.markdown("Describe a Windows problem for guided troubleshooting, trusted references, and optional read-only diagnostics.")
+            render_application_header()
             render_reply_mode()
         if category := st.session_state.category:
             st.markdown(f"**{CATEGORY_LABELS[category]}**")
@@ -1014,8 +1016,7 @@ def render_workspace(settings: AISettings, secrets: tuple[str, ...]) -> None:
             heading = st.container(key="session-heading")
             with heading:
                 mode = current_mode()
-                title = title_from_problem(session_title(mode, current_memory(), secrets), secrets, max_length=72)
-                st.html(f"<h1>{escape(title)}</h1>")
+                render_application_header()
                 render_reply_mode()
                 status = st.container()
 
