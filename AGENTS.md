@@ -66,6 +66,7 @@ Support all five specialized categories and use General Troubleshooting for Wind
 | `analyze_error_message()` | Identify or classify a user-provided error message. |
 
 - Expose an explicit, restricted set of callable functions. Never give the model unrestricted access to PowerShell, terminals, or arbitrary system commands.
+- Apply the tool-first policy on every live conversation turn. Reuse a recent measurement when it answers the same question. When a new observation would affect the next step, have the model compare the information needed with the registered read-only tools before suggesting a manual check. Request consent before any collection, and keep manual guidance available if the user declines, the tool is unavailable, the observation is outside its scope, or execution fails.
 - Report diagnostic results only from actual tool execution. Show which tools ran and their relevant findings in the interface.
 - Bound tool-calling loops to prevent repeated actions and uncontrolled API usage.
 - Consider additional read-only tools after the planned capabilities work reliably.

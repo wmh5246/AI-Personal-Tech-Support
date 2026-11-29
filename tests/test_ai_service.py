@@ -3,23 +3,57 @@
 import json
 import os
 import unittest
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from httpx2 import Request, Response
-from openai import APIConnectionError, APIStatusError, APITimeoutError
+from httpx2 import Client, MockTransport, Request, Response
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+from openai.types.responses import ResponseFunctionToolCall
 
 from ai_service import (
     DEFAULT_MODEL,
+    MAX_CONTEXT_MEASUREMENTS,
     MAX_CONTEXT_MESSAGES,
     MAX_OUTPUT_TOKENS,
     REQUEST_TIMEOUT_SECONDS,
     AIServiceError,
     AISettings,
+    PendingDiagnostic,
+    get_diagnostic_follow_up,
     get_live_reply,
     load_ai_settings,
 )
 from diagnostic_state import DiagnosticMemory, DiagnosticReply, FACT_LABELS, FactUpdates, Stage
+from diagnostic_tools import BYTES_PER_GIB, DiskSpaceResult
+
+
+def disk_call(**changes) -> ResponseFunctionToolCall:
+    fields = {
+        "type": "function_call",
+        "id": "fc_storage",
+        "call_id": "call_storage",
+        "name": "check_disk_space",
+        "arguments": "{}",
+        "status": "completed",
+    }
+    return ResponseFunctionToolCall(**{**fields, **changes})
+
+
+def structured_diagnostic_offer(name):
+    reply = DiagnosticReply(
+        reply="",
+        detected_category="performance",
+        stage=Stage.GATHER,
+        new_facts=FactUpdates(**{kind: [] for kind in FACT_LABELS}),
+        possible_causes=[],
+        unresolved_questions=[],
+        citation_ids=[],
+        step=None,
+        diagnostic_to_offer=name,
+    )
+    return SimpleNamespace(status="completed", output=[], output_text=reply.model_dump_json())
 
 
 class AIServiceTests(unittest.TestCase):
@@ -62,6 +96,7 @@ class AIServiceTests(unittest.TestCase):
             {"role": "user", "text": "Old note.", "mode": "live"},
             *[{"role": "user", "text": f"Live note {i}.", "mode": "live"} for i in range(MAX_CONTEXT_MESSAGES)],
             {"role": "user", "text": "Preview note.", "mode": "preview"},
+            {"role": "diagnostic", "text": "Diagnostic card display text.", "mode": "live"},
         ]
         settings = AISettings(api_key="fixture-value", model="chosen-model")
 
@@ -78,9 +113,19 @@ class AIServiceTests(unittest.TestCase):
         self.assertIn("Internet & Wi-Fi", request["instructions"])
         self.assertEqual(request["max_output_tokens"], MAX_OUTPUT_TOKENS)
         self.assertIs(request["store"], False)
-        self.assertNotIn("tools", request)
+        self.assertIs(request["parallel_tool_calls"], False)
+        self.assertEqual(request["tool_choice"], "auto")
+        self.assertEqual(request["include"], ["reasoning.encrypted_content"])
+        self.assertEqual(len(request["tools"]), 1)
+        tool = request["tools"][0]
+        self.assertEqual((tool["type"], tool["name"], tool["strict"]), ("function", "check_disk_space", True))
+        self.assertEqual(
+            tool["parameters"],
+            {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+        )
         self.assertTrue(request["text"]["format"]["strict"])
         self.assertEqual(request["text"]["format"]["schema"], DiagnosticReply.model_json_schema())
+        self.assertIn("diagnostic_to_offer", request["text"]["format"]["schema"]["required"])
         self.assertEqual(
             request["input"][1:], [{"role": "user", "content": f"Live note {i}."} for i in range(MAX_CONTEXT_MESSAGES)]
         )
@@ -191,3 +236,238 @@ class AIServiceTests(unittest.TestCase):
                 update = get_live_reply(self.settings, self.history, None, self.memory)
                 self.assertEqual(update.reply, base["reply"])
                 self.assertEqual(update.citation_ids, expected)
+
+    def test_valid_tool_call_becomes_pending_without_a_second_request(self):
+        self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
+        pending = get_live_reply(self.settings, self.history, None, self.memory)
+
+        self.assertIsInstance(pending, PendingDiagnostic)
+        self.assertEqual(pending.call_id, "call_storage")
+        self.create_response.assert_called_once()
+        self.assertNotIn("My Wi-Fi drops.", repr(pending))
+
+    def test_structured_diagnostic_choice_becomes_pending_only_after_a_native_call(self):
+        native_call = disk_call(call_id="call_selected_by_provider")
+        self.create_response.side_effect = [
+            structured_diagnostic_offer("check_disk_space"),
+            SimpleNamespace(status="completed", output=[native_call], output_text=""),
+        ]
+
+        pending = get_live_reply(self.settings, self.history, None, self.memory)
+
+        self.assertIsInstance(pending, PendingDiagnostic)
+        self.assertEqual(pending.call_id, native_call.call_id)
+        self.assertEqual(self.create_response.call_count, 2)
+        first, retry = (call.kwargs for call in self.create_response.call_args_list)
+        self.assertEqual(first["tool_choice"], "auto")
+        self.assertEqual(retry["tool_choice"], {"type": "function", "name": "check_disk_space"})
+        for request in (first, retry):
+            self.assertIs(request["store"], False)
+            self.assertNotIn("previous_response_id", request)
+        self.assertEqual(retry["input"], first["input"])
+        self.assertEqual(retry["tools"], first["tools"])
+
+    def test_structured_diagnostic_choice_has_a_single_bounded_native_call_attempt(self):
+        for name, request_count in (("unregistered_tool", 1), ("check_disk_space", 2)):
+            with self.subTest(name=name):
+                self.create_response.reset_mock()
+                self.create_response.return_value = structured_diagnostic_offer(name)
+                with self.assertRaisesRegex(AIServiceError, "unsupported diagnostic request") as raised:
+                    get_live_reply(self.settings, self.history, None, self.memory)
+                self.assertEqual(self.create_response.call_count, request_count)
+                self.assertNotIn("unregistered_tool", str(raised.exception))
+
+    def test_tool_result_follow_up_rejects_structured_diagnostic_choices(self):
+        self.create_response.side_effect = [
+            SimpleNamespace(status="completed", output=[disk_call()], output_text=""),
+            structured_diagnostic_offer("check_disk_space"),
+        ]
+        pending = get_live_reply(self.settings, self.history, None, self.memory)
+
+        with self.assertRaisesRegex(AIServiceError, "unsupported diagnostic request"):
+            get_diagnostic_follow_up(self.settings, pending, {"status": "declined"})
+
+        self.assertEqual(self.create_response.call_count, 2)
+        self.assertEqual(self.create_response.call_args.kwargs["tool_choice"], "none")
+
+    def test_initial_reports_preserve_automatic_tool_selection(self):
+        scenarios = [
+            ("My computer has been running slowly lately, and I think my C: drive might be almost full.", None, None),
+            ("Windows keeps telling me that I am running out of storage.", None, None),
+            ("I cannot install a game because there might not be enough disk space.", None, None),
+            ("My Bluetooth headphones are connected, but I cannot hear any sound.", "audio", "Which output is selected?"),
+            ("My PC is acting up.", None, "What changed or stopped working?"),
+        ]
+        # These fixture replies exercise the API wiring. Live checks evaluate the model's actual choices.
+        for description, category, guidance in scenarios:
+            with self.subTest(description=description):
+                self.create_response.reset_mock()
+                if guidance is None:
+                    response = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
+                else:
+                    reply = DiagnosticReply(
+                        reply=guidance,
+                        detected_category=category,
+                        stage=Stage.IDENTIFY,
+                        new_facts=FactUpdates(**{kind: [] for kind in FACT_LABELS}),
+                        possible_causes=[],
+                        unresolved_questions=[],
+                        citation_ids=[],
+                        step=None,
+                    )
+                    response = SimpleNamespace(status="completed", output_text=reply.model_dump_json())
+                self.create_response.return_value = response
+
+                history = [{"role": "user", "text": description, "mode": "live"}]
+                result = get_live_reply(self.settings, history, None, DiagnosticMemory(original_problem=description))
+
+                self.create_response.assert_called_once()
+                request = self.create_response.call_args.kwargs
+                self.assertEqual(request["tool_choice"], "auto")
+                self.assertEqual(request["tools"][0]["name"], "check_disk_space")
+                self.assertEqual(request["input"][-1], {"role": "user", "content": description})
+                notes = json.loads(request["input"][0]["content"].split("\n", 1)[1])
+                self.assertNotIn("diagnostic_context_at", notes)
+                instructions = " ".join(request["instructions"].split())
+                self.assertIn("request that tool before asking the user to obtain the same information manually", instructions)
+                self.assertIn("The user does not need to ask for a diagnostic", instructions)
+                if guidance is None:
+                    self.assertIsInstance(result, PendingDiagnostic)
+                else:
+                    self.assertEqual(result, reply)
+
+    def test_retained_measurements_include_a_utc_reference_time_for_reuse(self):
+        reference_time = datetime(2026, 11, 29, 12, tzinfo=UTC)
+        measurements = [
+            DiskSpaceResult(
+                status="success",
+                drive="C:",
+                total_bytes=16 * BYTES_PER_GIB,
+                used_bytes=12 * BYTES_PER_GIB,
+                available_bytes=4 * BYTES_PER_GIB,
+                used_percent=75.0,
+                collected_at=(reference_time - timedelta(minutes=minutes)).isoformat(),
+                error=None,
+            )
+            for minutes in range(MAX_CONTEXT_MEASUREMENTS + 1, 0, -1)
+        ]
+        self.memory.disk_measurements.extend(measurements)
+        self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
+
+        with patch("ai_service.datetime", wraps=datetime) as service_clock:
+            service_clock.now.return_value = reference_time
+            get_live_reply(self.settings, self.history, None, self.memory)
+
+        request = self.create_response.call_args.kwargs
+        notes = json.loads(request["input"][0]["content"].split("\n", 1)[1])
+        self.assertEqual(notes["diagnostic_context_at"], reference_time.isoformat())
+        self.assertEqual(notes["disk_measurements"], [asdict(item) for item in measurements[-MAX_CONTEXT_MEASUREMENTS:]])
+        self.assertEqual(self.memory.disk_measurements, measurements)
+        self.assertIn("First reuse a recent successful measurement", request["instructions"])
+
+    def test_invalid_tool_requests_fail_safely(self):
+        for items in [
+            [disk_call(name="unregistered_name")],
+            [disk_call(namespace="unregistered_namespace")],
+            [disk_call(arguments='{"drive": "D:"}')],
+            [disk_call(arguments="[]")],
+            [disk_call(arguments="")],
+            [disk_call(call_id=" ")],
+            [disk_call(status="incomplete")],
+            [disk_call(), disk_call(call_id="call_another")],
+            [SimpleNamespace(type="custom_tool_call")],
+        ]:
+            with self.subTest(items=items):
+                self.create_response.reset_mock()
+                self.create_response.return_value = SimpleNamespace(status="completed", output=items)
+                with self.assertRaisesRegex(AIServiceError, "unsupported diagnostic request") as raised:
+                    get_live_reply(self.settings, self.history, None, self.memory)
+                self.assertNotIn("unregistered_", str(raised.exception))
+                self.create_response.assert_called_once()
+
+    def test_stateless_continuation_replays_sdk_reasoning_and_the_exact_call(self):
+        reasoning = {"type": "reasoning", "id": "rs_storage", "summary": [], "encrypted_content": "opaque-fixture"}
+        call = disk_call().to_dict()
+        reply = DiagnosticReply(
+            reply="The measurement shows the system drive has some space available.",
+            detected_category="storage",
+            stage=Stage.EVALUATE,
+            new_facts=FactUpdates(**{kind: [] for kind in FACT_LABELS}),
+            possible_causes=[],
+            unresolved_questions=[],
+            citation_ids=[],
+            step=None,
+        )
+        message = {
+            "type": "message",
+            "id": "msg_storage",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": reply.model_dump_json(), "annotations": []}],
+        }
+        requests = []
+
+        def answer(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            items = [reasoning, call] if len(requests) == 1 else [message]
+            return Response(200, json={
+                "object": "response",
+                "id": f"resp_storage{len(requests)}",
+                "created_at": 0,
+                "status": "completed",
+                "model": payload["model"],
+                "output": items,
+                "tool_choice": payload["tool_choice"],
+                "parallel_tool_calls": False,
+                "tools": payload["tools"],
+            })
+
+        # Exercise real SDK request serialization and response parsing without a network request.
+        self.client.side_effect = lambda **kwargs: OpenAI(
+            **kwargs, http_client=Client(transport=MockTransport(answer)),
+        )
+        history = [{"role": "user", "text": "I received a low disk space alert.", "mode": "live"}]
+        pending = get_live_reply(self.settings, history, "Storage", self.memory)
+        self.assertIsInstance(pending, PendingDiagnostic)
+        measurement = {
+            "status": "success",
+            "drive": "C:",
+            "total_bytes": 16 * 2**30,
+            "used_bytes": 12 * 2**30,
+            "available_bytes": 4 * 2**30,
+            "used_percent": 75.0,
+            "collected_at": "2026-01-01T00:00:00+00:00",
+            "error": None,
+        }
+        changed_settings = AISettings(api_key="fixture-value", model="different-model")
+        self.assertEqual(get_diagnostic_follow_up(changed_settings, pending, measurement), reply)
+
+        first, follow_up = requests
+        self.assertEqual(first["tool_choice"], "auto")
+        for request in (first, follow_up):
+            self.assertIs(request["store"], False)
+            self.assertIs(request["parallel_tool_calls"], False)
+            self.assertNotIn("previous_response_id", request)
+            self.assertEqual(request["model"], self.settings.model)
+            self.assertTrue(request["text"]["format"]["strict"])
+        self.assertEqual(follow_up["tool_choice"], "none")
+        self.assertEqual(follow_up["instructions"], first["instructions"])
+        self.assertEqual(follow_up["input"][:-1], [*first["input"], reasoning, call])
+        result = follow_up["input"][-1]
+        self.assertEqual(result["type"], "function_call_output")
+        self.assertEqual(result["call_id"], call["call_id"])
+        self.assertEqual(json.loads(result["output"]), measurement)
+
+    def test_decline_sends_no_measurements_and_a_follow_up_tool_call_is_rejected(self):
+        self.create_response.return_value = SimpleNamespace(status="completed", output=[disk_call()], output_text="")
+        pending = get_live_reply(self.settings, self.history, None, self.memory)
+        self.assertIsInstance(pending, PendingDiagnostic)
+
+        with self.assertRaisesRegex(AIServiceError, "unsupported diagnostic request"):
+            get_diagnostic_follow_up(self.settings, pending, {"status": "declined"})
+
+        self.assertEqual(self.create_response.call_count, 2)
+        follow_up = self.create_response.call_args.kwargs
+        self.assertEqual(follow_up["tool_choice"], "none")
+        self.assertEqual(json.loads(follow_up["input"][-1]["output"]), {"status": "declined"})

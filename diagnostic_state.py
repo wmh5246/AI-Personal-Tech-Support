@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from diagnostic_tools import DiskSpaceResult
+
 
 SpecializedCategory = Literal["internet", "performance", "storage", "audio", "gaming"]
 Category = Literal[SpecializedCategory, "general"]
@@ -78,23 +80,37 @@ class StepFeedback:
 class DiagnosticReply(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reply: str
+    reply: str = Field(
+        description="Text for the user. An available diagnostic proposal belongs in a function call, not in this text."
+    )
     detected_category: Category | None
     stage: Stage
     new_facts: FactUpdates
     possible_causes: list[PossibleCause]
     unresolved_questions: list[str]
     citation_ids: list[str] = Field(description="IDs of supplied references actually used to support this reply.")
-    step: GuidedStep | None = Field(description="One manual troubleshooting action, or null if none is recommended.")
+    step: GuidedStep | None = Field(
+        description="One action the user can perform or null. Leave null for an app diagnostic proposal."
+    )
+    diagnostic_to_offer: str | None = Field(
+        description=(
+            "If your next action should obtain a new measurement with an offered tool and you are returning JSON, "
+            "give the exact function name. Use null for questions, manual steps, and result interpretation."
+        )
+    )
 
     @model_validator(mode="before")
     @classmethod
-    def ignore_unusable_citations(cls, data):
-        """A missing or malformed citation field should not discard otherwise usable guidance."""
+    def normalize_reply_fields(cls, data):
+        """Keep usable guidance when a reply omits optional content."""
         if not isinstance(data, dict):
             return data
         ids = data.get("citation_ids")
-        return {**data, "citation_ids": [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else []}
+        return {
+            **data,
+            "citation_ids": [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else [],
+            "diagnostic_to_offer": data.get("diagnostic_to_offer"),
+        }
 
 
 @dataclass
@@ -106,6 +122,7 @@ class DiagnosticMemory:
     possible_causes: list[str] = field(default_factory=list)
     unresolved_questions: list[str] = field(default_factory=list)
     step_history: list[StepFeedback] = field(default_factory=list)
+    disk_measurements: list[DiskSpaceResult] = field(default_factory=list)
 
     def apply(self, reply: DiagnosticReply, user_reports: list[str]) -> None:
         """Apply one valid turn, keeping reported details until an explicit correction."""

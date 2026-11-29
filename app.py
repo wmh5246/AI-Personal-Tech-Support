@@ -1,17 +1,37 @@
 """Streamlit entry point for the local Windows troubleshooting interface."""
 
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
+from uuid import uuid4
 
 import streamlit as st
 
 try:
-    from ai_service import AIServiceError, AISettings, MISSING_KEY, get_live_reply, load_ai_settings
+    from ai_service import (
+        AIServiceError,
+        AISettings,
+        MISSING_KEY,
+        PendingDiagnostic,
+        get_diagnostic_follow_up,
+        get_live_reply,
+        load_ai_settings,
+    )
 except ModuleNotFoundError:
     st.error("A Python package is missing. Install the packages in requirements.txt, then restart the app.")
     st.stop()
 
-from diagnostic_state import Category, DiagnosticMemory, FACT_LABELS, GuidedStep, Stage, StepFeedback, StepOutcome
+from diagnostic_state import (
+    Category,
+    DiagnosticMemory,
+    DiagnosticReply,
+    FACT_LABELS,
+    GuidedStep,
+    Stage,
+    StepFeedback,
+    StepOutcome,
+)
+from diagnostic_tools import BYTES_PER_GIB, DiskSpaceResult, check_disk_space
 from knowledge_base import KnowledgeDocument, RetrievalResult, resolve_citations, retrieve_references
 from troubleshooting import CATEGORY_LABELS, QUICK_STARTS, detect_preview_category, placeholder_reply
 
@@ -26,6 +46,17 @@ class ChatMessage(TypedDict):
     citations: NotRequired[tuple[KnowledgeDocument, ...]]
     step: NotRequired[GuidedStep]
     feedback: NotRequired[StepFeedback]
+    diagnostic_status: NotRequired[Literal["pending", "finished", "declined", "cancelled"]]
+    disk_result: NotRequired[DiskSpaceResult]
+
+
+@dataclass
+class DiagnosticConsent:
+    request: PendingDiagnostic
+    message_index: int
+    references: tuple[KnowledgeDocument, ...]
+    decision: bool | None = None
+    consent_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 def reset_session() -> None:
@@ -38,6 +69,7 @@ def reset_session() -> None:
     st.session_state.reply_pending = False
     st.session_state.last_retrieval = None
     st.session_state.active_step = None
+    st.session_state.pending_diagnostic = None
     st.session_state.diagnostics = {"live": DiagnosticMemory(), "preview": DiagnosticMemory()}
 
 
@@ -45,6 +77,7 @@ def select_category(category: Category | None) -> None:
     detected = current_memory().detected_category
     if not st.session_state.preview_mode and (st.session_state.category or detected) != (category or detected):
         st.session_state.active_step = None
+        cancel_pending_diagnostic()
     st.session_state.category = category
 
 
@@ -69,7 +102,7 @@ def queue_message(text: str, feedback: StepFeedback | None = None) -> None:
 
 def submit_problem() -> None:
     """Record a submitted message and queue exactly one reply."""
-    if st.session_state.reply_pending:
+    if st.session_state.reply_pending or st.session_state.pending_diagnostic is not None:
         return
     problem = (st.session_state.problem_input or "").strip()
     if not any(character.isprintable() and not character.isspace() for character in problem):
@@ -79,7 +112,12 @@ def submit_problem() -> None:
 
 
 def submit_step_feedback(index: int, outcome: StepOutcome) -> None:
-    if st.session_state.preview_mode or st.session_state.reply_pending or st.session_state.active_step != index:
+    if (
+        st.session_state.preview_mode
+        or st.session_state.reply_pending
+        or st.session_state.pending_diagnostic is not None
+        or st.session_state.active_step != index
+    ):
         return
     message = st.session_state.messages[index]
     step = message["step"]
@@ -97,6 +135,29 @@ def submit_step_feedback(index: int, outcome: StepOutcome) -> None:
     queue_message(f"{report}\n{details}" if details else report, feedback)
 
 
+def cancel_pending_diagnostic() -> None:
+    consent = st.session_state.pending_diagnostic
+    if consent is not None:
+        st.session_state.messages[consent.message_index]["diagnostic_status"] = "cancelled"
+        st.session_state.pending_diagnostic = None
+
+
+def change_preview_mode() -> None:
+    if st.session_state.preview_mode:
+        cancel_pending_diagnostic()
+
+
+def submit_diagnostic_decision(consent_id: str, approved: bool) -> None:
+    consent = st.session_state.pending_diagnostic
+    if (
+        not st.session_state.preview_mode
+        and consent is not None
+        and consent.consent_id == consent_id
+        and consent.decision is None
+    ):
+        consent.decision = approved
+
+
 def render_sidebar(settings: AISettings):
     with st.sidebar:
         st.header("Your session", anchor=False)
@@ -109,10 +170,10 @@ def render_sidebar(settings: AISettings):
             width="stretch",
             on_click=reset_session,
         )
-        st.caption("Starting a new session clears the conversation, diagnostic notes, sources, and steps.")
+        st.caption("Starting a new session clears the conversation, diagnostic notes, sources, steps, and measurements.")
 
         st.divider()
-        st.toggle("Simulated preview", key="preview_mode", value=not settings.api_key)
+        st.toggle("Simulated preview", key="preview_mode", value=not settings.api_key, on_change=change_preview_mode)
     return details
 
 
@@ -120,7 +181,9 @@ def render_session_details(memory: DiagnosticMemory) -> None:
     manual_category = st.session_state.category
     detected_category = memory.detected_category
     category = manual_category or detected_category
-    if memory.stage == Stage.RESOLVE:
+    if st.session_state.pending_diagnostic is not None:
+        status = "Waiting for diagnostic permission"
+    elif memory.stage == Stage.RESOLVE:
         status = "Review outcome"
     elif memory.original_problem is not None:
         status = "In progress"
@@ -179,6 +242,10 @@ def render_session_details(memory: DiagnosticMemory) -> None:
                 st.text(f"{feedback.title} · {feedback.outcome.value}")
                 if feedback.details:
                     st.text(feedback.details)
+        if memory.disk_measurements:
+            latest = memory.disk_measurements[-1]
+            st.caption("Latest local disk measurement")
+            st.text(f"{latest.drive} · {format_gib(latest.available_bytes)} available")
 
 
 def render_step_status() -> None:
@@ -228,6 +295,9 @@ def render_quick_starts() -> None:
 
 
 def render_message(message: ChatMessage) -> None:
+    if message["role"] == "diagnostic":
+        render_diagnostic_card(message)
+        return
     is_assistant = message["role"] == "assistant"
     avatar = ":material/support_agent:" if is_assistant else ":material/person:"
     with st.chat_message(message["role"], avatar=avatar):
@@ -250,6 +320,62 @@ def render_message(message: ChatMessage) -> None:
                 st.caption("General AI guidance · No knowledge base sources cited for this reply.")
 
 
+def format_gib(value: int) -> str:
+    return f"{value / BYTES_PER_GIB:,.2f} GiB"
+
+
+def render_diagnostic_card(message: ChatMessage) -> None:
+    status = message["diagnostic_status"]
+    with st.chat_message("assistant", avatar=":material/hard_drive:"):
+        with st.container(border=True):
+            st.markdown("**Check system drive disk space**")
+            if status == "pending":
+                render_diagnostic_permission()
+            elif status == "declined":
+                st.caption("Declined · No disk information collected")
+            elif status == "cancelled":
+                st.caption("Cancelled · No disk information collected")
+            else:
+                result = message["disk_result"]
+                if result.status == "error":
+                    st.warning(f"Diagnostic could not complete. {result.error}")
+                    return
+                st.caption("Completed · Measured on this computer")
+                st.text(f"System drive {result.drive} · Collected {result.collected_at}")
+                total, used, available = st.columns(3, gap="small")
+                total.metric("Total capacity", format_gib(result.total_bytes))
+                used.metric("Used storage", format_gib(result.used_bytes))
+                available.metric("Available storage", format_gib(result.available_bytes))
+                st.progress(result.used_percent / 100, text=f"Disk usage · {result.used_percent:.1f}%")
+
+
+def render_diagnostic_permission() -> None:
+    consent = st.session_state.pending_diagnostic
+    st.caption("Requested by AI · Awaiting permission")
+    st.markdown(
+        "Checking the Windows system drive can help determine whether there is too little space for the task. "
+        "This **read-only** check collects the drive letter, storage totals, usage percentage, and collection time."
+    )
+    st.markdown(
+        "Approval applies to this check only. The app sends the result to **OpenAI** for interpretation "
+        "and may include it in later live replies during this session."
+    )
+    allow, decline = st.columns(2, gap="small")
+    allow.button(
+        "Allow diagnostic",
+        key=f"allow-diagnostic-{consent.consent_id}",
+        type="primary",
+        on_click=submit_diagnostic_decision,
+        args=(consent.consent_id, True),
+    )
+    decline.button(
+        "Decline",
+        key=f"decline-diagnostic-{consent.consent_id}",
+        on_click=submit_diagnostic_decision,
+        args=(consent.consent_id, False),
+    )
+
+
 def render_step(step: GuidedStep, feedback: StepFeedback | None) -> None:
     with st.container(border=True):
         st.caption("Troubleshooting step")
@@ -266,7 +392,7 @@ def render_step(step: GuidedStep, feedback: StepFeedback | None) -> None:
 
 def render_feedback_controls() -> None:
     index = st.session_state.active_step
-    if st.session_state.preview_mode or index is None:
+    if st.session_state.preview_mode or st.session_state.pending_diagnostic is not None or index is None:
         return
     step = st.session_state.messages[index]["step"]
     # Submit the note and outcome together. Enter alone must not choose an outcome.
@@ -289,6 +415,81 @@ def reported_text(message: ChatMessage) -> str:
     return feedback.details if feedback is not None else message["text"]
 
 
+def live_user_reports() -> list[str]:
+    return [
+        reported_text(turn)
+        for turn in st.session_state.messages
+        if turn["mode"] == "live" and turn["role"] == "user"
+    ]
+
+
+def record_live_reply(
+    update: DiagnosticReply,
+    references: tuple[KnowledgeDocument, ...],
+    user_reports: list[str],
+    feedback: StepFeedback | None = None,
+) -> None:
+    memory = st.session_state.diagnostics["live"]
+    messages = st.session_state.messages
+    previous_category = memory.detected_category
+    memory.apply(update, user_reports)
+    message: ChatMessage = {
+        "role": "assistant",
+        "text": update.reply.strip(),
+        "mode": "live",
+        "citations": resolve_citations(update.citation_ids, references),
+    }
+    confirmed_solved = feedback is not None and feedback.outcome == StepOutcome.SOLVED
+    if confirmed_solved:
+        memory.stage = Stage.RESOLVE
+    if memory.stage == Stage.RESOLVE or (
+        st.session_state.category is None and memory.detected_category != previous_category
+    ):
+        st.session_state.active_step = None
+    step = update.step
+    if not confirmed_solved and step is not None and step.title and step.instructions and step.expected:
+        message["step"] = step
+        st.session_state.active_step = len(messages)
+    messages.append(message)
+    render_message(message)
+
+
+def collect_pending_diagnostic(settings: AISettings) -> tuple[DiagnosticConsent, dict] | None:
+    """Consume permission before measuring, then retain the outcome for the conversation."""
+    consent = st.session_state.pending_diagnostic
+    if consent is None:
+        return None
+    if st.session_state.preview_mode or not settings.api_key:
+        cancel_pending_diagnostic()
+        return None
+    if consent.decision is None:
+        return None
+
+    st.session_state.pending_diagnostic = None
+    card = st.session_state.messages[consent.message_index]
+    if not consent.decision:
+        card["diagnostic_status"] = "declined"
+        return consent, {"status": "declined"}
+
+    # PendingDiagnostic represents the sole approved function. Model input cannot select a path or vary this call.
+    result = check_disk_space()
+    card["disk_result"] = result
+    card["diagnostic_status"] = "finished"
+    if result.status == "success":
+        st.session_state.diagnostics["live"].disk_measurements.append(result)
+    return consent, asdict(result)
+
+
+def interpret_diagnostic(settings: AISettings, consent: DiagnosticConsent, outcome: dict) -> None:
+    try:
+        with st.spinner("Waiting for OpenAI to continue…", show_time=True):
+            update = get_diagnostic_follow_up(settings, consent.request, outcome)
+    except AIServiceError as error:
+        st.session_state.reply_error = str(error)
+        return
+    record_live_reply(update, consent.references, live_user_reports())
+
+
 def reply_to_pending_message(settings: AISettings) -> None:
     if not st.session_state.reply_pending:
         return
@@ -299,7 +500,6 @@ def reply_to_pending_message(settings: AISettings) -> None:
     mode = messages[-1]["mode"]
     memory = st.session_state.diagnostics[mode]
     category = st.session_state.category
-    message: ChatMessage = {"role": "assistant", "text": "", "mode": mode}
     if mode == "preview":
         first_message = not any(message["mode"] == "preview" for message in messages[:-1])
         previous_category = memory.detected_category
@@ -310,13 +510,14 @@ def reply_to_pending_message(settings: AISettings) -> None:
         if asking_for_details:
             memory.stage = Stage.GATHER if category else Stage.IDENTIFY
             memory.unresolved_questions = [reply]
+        message: ChatMessage = {"role": "assistant", "text": reply, "mode": mode}
+        messages.append(message)
+        render_message(message)
     else:
         category_label = CATEGORY_LABELS[category] if category else None
         feedback = messages[-1].get("feedback")
         latest = reported_text(messages[-1]) or (feedback.outcome.value if feedback else "")
-        user_reports = [
-            reported_text(turn) for turn in messages if turn["mode"] == "live" and turn["role"] == "user"
-        ]
+        user_reports = live_user_reports()
         retrieval = retrieve_references(
             latest,
             original=memory.original_problem or "",
@@ -331,23 +532,13 @@ def reply_to_pending_message(settings: AISettings) -> None:
         except AIServiceError as error:
             st.session_state.reply_error = str(error)
             return
-        previous_category = memory.detected_category
-        memory.apply(update, user_reports)
-        reply = update.reply.strip()
-        message["citations"] = resolve_citations(update.citation_ids, retrieval.documents)
-        confirmed_solved = feedback is not None and feedback.outcome == StepOutcome.SOLVED
-        if confirmed_solved:
-            memory.stage = Stage.RESOLVE
-        if memory.stage == Stage.RESOLVE or (category is None and memory.detected_category != previous_category):
-            st.session_state.active_step = None
-        step = update.step
-        if not confirmed_solved and step is not None and step.title and step.instructions and step.expected:
-            message["step"] = step
-            st.session_state.active_step = len(messages)
-
-    message["text"] = reply
-    messages.append(message)
-    render_message(message)
+        if isinstance(update, PendingDiagnostic):
+            st.session_state.pending_diagnostic = DiagnosticConsent(update, len(messages), retrieval.documents)
+            card: ChatMessage = {"role": "diagnostic", "text": "", "mode": "live", "diagnostic_status": "pending"}
+            messages.append(card)
+            render_message(card)
+        else:
+            record_live_reply(update, retrieval.documents, user_reports, feedback)
 
 
 def render_conversation(settings: AISettings) -> None:
@@ -361,7 +552,8 @@ def render_conversation(settings: AISettings) -> None:
             st.caption(
                 "Live AI · Searching the knowledge base runs on this computer. Sending a message shares your recent live "
                 "conversation, diagnostic notes, step feedback, selected category, and any retrieved reference summaries with OpenAI. "
-                "Leave out passwords and other sensitive details."
+                "If you approve a local diagnostic, its result is also shared with OpenAI and may be used in later live replies "
+                "in this session. Leave out passwords and other sensitive details."
             )
         if live_key_missing:
             st.warning(f"{MISSING_KEY} Turn on Simulated preview to continue without a key.")
@@ -369,9 +561,12 @@ def render_conversation(settings: AISettings) -> None:
             st.markdown("**Tell us what’s happening.**")
             st.caption("For example, “My Wi-Fi disconnects during video calls.”")
 
+        follow_up = collect_pending_diagnostic(settings)
         for message in st.session_state.messages:
             render_message(message)
 
+        if follow_up is not None:
+            interpret_diagnostic(settings, *follow_up)
         reply_to_pending_message(settings)
         if not live_key_missing:
             render_feedback_controls()
@@ -385,7 +580,7 @@ def render_conversation(settings: AISettings) -> None:
         "Describe your Windows PC problem",
         key="problem_input",
         max_chars=MAX_PROBLEM_LENGTH,
-        disabled=live_key_missing,
+        disabled=live_key_missing or st.session_state.pending_diagnostic is not None,
         on_submit=submit_problem,
     )
 
@@ -404,6 +599,7 @@ def main() -> None:
     st.session_state.setdefault("reply_pending", False)
     st.session_state.setdefault("last_retrieval", None)
     st.session_state.setdefault("active_step", None)
+    st.session_state.setdefault("pending_diagnostic", None)
     st.session_state.setdefault("diagnostics", {"live": DiagnosticMemory(), "preview": DiagnosticMemory()})
 
     settings = load_ai_settings()
